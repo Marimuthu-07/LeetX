@@ -2,6 +2,7 @@ import type {
   ApproachMetadata,
   LanguagesConfig,
   ProblemMetadata,
+  SubmissionManifest,
   TestRunRecord,
   TestSuiteFile,
   WorkspaceConfig,
@@ -37,6 +38,10 @@ export interface StorageBackend {
   listApproaches(approachesRootDir: string): Promise<readonly StoredApproachRecord[]>;
   readApproach(approachDir: string): Promise<ApproachMetadata>;
   writeApproach(approachDir: string, metadata: ApproachMetadata): Promise<void>;
+  removeApproachDir(approachesRootDir: string, approachName: string): Promise<void>;
+
+  readSubmissionManifest(submissionsDir: string): Promise<SubmissionManifest>;
+  writeSubmissionManifest(submissionsDir: string, manifest: SubmissionManifest): Promise<void>;
 
   readTestCases(testsDir: string, kind: 'examples' | 'custom'): Promise<TestSuiteFile>;
   writeTestCases(testsDir: string, kind: 'examples' | 'custom', suite: TestSuiteFile): Promise<void>;

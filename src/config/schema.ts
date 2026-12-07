@@ -173,6 +173,20 @@ export const TestRunRecordSchema = z.object({
   ranAt: IsoTimestampSchema,
 });
 
+export const SubmissionManifestEntrySchema = z.object({
+  languageId: z.string().min(1),
+  approachName: z.string().min(1),
+  sourceFile: z.string().min(1),
+  entryFile: z.string().min(1),
+  promotedAt: IsoTimestampSchema,
+});
+
+export const SubmissionManifestSchema = z.object({
+  schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),
+  entries: z.record(z.string().min(1), SubmissionManifestEntrySchema).default({}),
+  updatedAt: IsoTimestampSchema.optional(),
+});
+
 export type DirectoryLayout = z.infer<typeof DirectoryLayoutSchema>;
 export type WorkspaceConfig = z.infer<typeof WorkspaceConfigSchema>;
 export type LanguageEntryConfig = z.infer<typeof LanguageEntryConfigSchema>;
@@ -182,5 +196,7 @@ export type ProblemMetadata = z.infer<typeof ProblemMetadataSchema>;
 export type ApproachMetadata = z.infer<typeof ApproachMetadataSchema>;
 export type TestSuiteFile = z.infer<typeof TestSuiteFileSchema>;
 export type TestRunRecord = z.infer<typeof TestRunRecordSchema>;
+export type SubmissionManifestEntry = z.infer<typeof SubmissionManifestEntrySchema>;
+export type SubmissionManifest = z.infer<typeof SubmissionManifestSchema>;
 export type Difficulty = z.infer<typeof DifficultySchema>;
 export type ProblemStatus = z.infer<typeof ProblemStatusSchema>;

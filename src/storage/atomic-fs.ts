@@ -1,9 +1,44 @@
 import { constants as fsConstants } from 'node:fs';
-import { access, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import {
+  access,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { ZodType, ZodTypeDef } from 'zod';
 import { StorageCorruptionError } from '../core/errors.js';
+
+export interface ExclusiveFileHandleLike {
+  stat(): Promise<{ readonly dev: number | bigint; readonly ino: number | bigint }>;
+  writeFile(data: string, options: { readonly encoding: BufferEncoding }): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface ExclusiveFileOps {
+  readonly ensureParentDir: (dirPath: string) => Promise<void>;
+  readonly openExclusive: (filePath: string) => Promise<ExclusiveFileHandleLike>;
+  readonly lstatPath: (
+    filePath: string,
+  ) => Promise<{
+    readonly dev: number | bigint;
+    readonly ino: number | bigint;
+    isSymbolicLink(): boolean;
+  }>;
+  readonly unlinkPath: (filePath: string) => Promise<void>;
+}
+
+const DEFAULT_EXCLUSIVE_FILE_OPS: ExclusiveFileOps = {
+  ensureParentDir: ensureDir,
+  openExclusive: (filePath: string) => open(filePath, 'wx', 0o644),
+  lstatPath: (filePath: string) => lstat(filePath),
+  unlinkPath: (filePath: string) => unlink(filePath),
+};
 
 export async function pathExists(targetPath: string): Promise<boolean> {
   try {
@@ -19,7 +54,93 @@ export async function ensureDir(dirPath: string): Promise<void> {
 }
 
 /**
- * Writes text atomically via a temporary sibling file and rename.
+ * Atomically creates a directory only if it does not already exist (recursive: false).
+ * Returns true if created, or false if the destination already existed (EEXIST).
+ */
+export async function createDirExclusive(dirPath: string): Promise<boolean> {
+  await ensureDir(path.dirname(dirPath));
+
+  try {
+    await mkdir(dirPath, { recursive: false });
+    return true;
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === 'EEXIST') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Atomically creates a new file only if it does not already exist (O_CREAT | O_EXCL via 'wx').
+ * On write failure, verifies via (dev, ino) that the path still points to the created file before
+ * unlinking, closes the handle reliably, and preserves the original write error if cleanup fails.
+ */
+export async function createFileExclusive(
+  filePath: string,
+  content: string,
+  ops: ExclusiveFileOps = DEFAULT_EXCLUSIVE_FILE_OPS,
+): Promise<boolean> {
+  await ops.ensureParentDir(path.dirname(filePath));
+
+  let handle: ExclusiveFileHandleLike;
+  try {
+    handle = await ops.openExclusive(filePath);
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === 'EEXIST') {
+      return false;
+    }
+    throw error;
+  }
+
+  let primaryError: unknown = undefined;
+  let wrote = false;
+
+  try {
+    const createdStat = await handle.stat();
+    try {
+      await handle.writeFile(content, { encoding: 'utf8' });
+      wrote = true;
+    } catch (writeError) {
+      primaryError = writeError;
+      try {
+        const currentStat = await ops.lstatPath(filePath);
+        if (
+          !currentStat.isSymbolicLink() &&
+          createdStat.ino !== 0 &&
+          createdStat.ino !== 0n &&
+          currentStat.dev === createdStat.dev &&
+          currentStat.ino === createdStat.ino
+        ) {
+          await ops.unlinkPath(filePath);
+        }
+      } catch {
+        // Best-effort cleanup; preserve primaryError even if lstat or unlink fails.
+      }
+    }
+  } catch (statError) {
+    primaryError = statError;
+  } finally {
+    try {
+      await handle.close();
+    } catch (closeError) {
+      if (primaryError === undefined) {
+        primaryError = closeError;
+      }
+    }
+  }
+
+  if (primaryError !== undefined) {
+    throw primaryError;
+  }
+
+  return wrote;
+}
+
+/**
+ * Writes text atomically via a temporary sibling file and rename (explicit overwrite).
  */
 export async function atomicWriteText(filePath: string, content: string): Promise<void> {
   const dir = path.dirname(filePath);
@@ -45,18 +166,18 @@ export async function atomicWriteJson(filePath: string, value: unknown): Promise
 }
 
 /**
- * Safely writes a file only if it does not already exist, unless overwrite is explicitly allowed.
+ * Safely writes a file without clobbering existing destinations unless overwrite is explicitly true.
  */
 export async function safeWriteText(
   filePath: string,
   content: string,
   options: { readonly overwrite?: boolean } = {},
 ): Promise<boolean> {
-  if (!options.overwrite && (await pathExists(filePath))) {
-    return false;
+  if (options.overwrite === true) {
+    await atomicWriteText(filePath, content);
+    return true;
   }
-  await atomicWriteText(filePath, content);
-  return true;
+  return createFileExclusive(filePath, content);
 }
 
 export async function readValidatedJson<T>(

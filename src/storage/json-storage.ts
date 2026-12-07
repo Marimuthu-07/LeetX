@@ -1,4 +1,4 @@
-import { readdir } from 'node:fs/promises';
+import { lstat, readdir, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -7,12 +7,14 @@ import {
   CUSTOM_TEST_FILE_NAME,
   EXAMPLES_TEST_FILE_NAME,
   PROBLEM_FILE_NAME,
+  SUBMISSION_MANIFEST_FILE_NAME,
   TEST_RESULTS_FILE_NAME,
 } from '../config/defaults.js';
 import {
   ApproachMetadataSchema,
   LanguagesConfigSchema,
   ProblemMetadataSchema,
+  SubmissionManifestSchema,
   TestRunRecordSchema,
   TestSuiteFileSchema,
   WorkspaceConfigSchema,
@@ -20,12 +22,13 @@ import {
   type ApproachMetadata,
   type LanguagesConfig,
   type ProblemMetadata,
+  type SubmissionManifest,
   type TestRunRecord,
   type TestSuiteFile,
   type WorkspaceConfig,
   type WorkspaceState,
 } from '../config/schema.js';
-import { WorkspaceNotInitializedError } from '../core/errors.js';
+import { LeetxError, WorkspaceNotInitializedError } from '../core/errors.js';
 import { getConfigPath, getLanguagesPath, getStatePath } from '../utils/paths.js';
 import { atomicWriteJson, pathExists, readValidatedJson } from './atomic-fs.js';
 import type {
@@ -151,6 +154,74 @@ export class JsonStorageBackend implements StorageBackend {
   async writeApproach(approachDir: string, metadata: ApproachMetadata): Promise<void> {
     const validated = ApproachMetadataSchema.parse(metadata);
     await atomicWriteJson(path.join(approachDir, APPROACH_FILE_NAME), validated);
+  }
+
+  async removeApproachDir(approachesRootDir: string, approachName: string): Promise<void> {
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(approachName)) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to remove approach with non-canonical identifier "${approachName}".`,
+      );
+    }
+
+    const resolvedRoot = path.resolve(approachesRootDir);
+    const targetDir = path.resolve(resolvedRoot, approachName);
+    const relative = path.relative(resolvedRoot, targetDir);
+    if (relative !== approachName || path.isAbsolute(relative)) {
+      throw new LeetxError('UNSAFE_PATH', `Refusing to remove unsafe approach path "${targetDir}".`);
+    }
+
+    const rootStat = await lstat(resolvedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to remove inside non-directory or symlinked approaches root "${resolvedRoot}".`,
+      );
+    }
+
+    const targetStat = await lstat(targetDir);
+    if (targetStat.isSymbolicLink()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to remove symlinked approach directory "${targetDir}".`,
+      );
+    }
+    if (!targetStat.isDirectory()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to remove non-directory approach path "${targetDir}".`,
+      );
+    }
+
+    const realRoot = await realpath(resolvedRoot);
+    const realTarget = await realpath(targetDir);
+    if (
+      path.relative(realRoot, realTarget) !== approachName ||
+      path.dirname(realTarget) !== realRoot
+    ) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Resolved path "${realTarget}" escapes approaches directory "${realRoot}".`,
+      );
+    }
+
+    await rm(targetDir, { recursive: true, force: false });
+  }
+
+  async readSubmissionManifest(submissionsDir: string): Promise<SubmissionManifest> {
+    const filePath = path.join(submissionsDir, SUBMISSION_MANIFEST_FILE_NAME);
+    if (!(await pathExists(filePath))) {
+      return { schemaVersion: CURRENT_SCHEMA_VERSION, entries: {} };
+    }
+    return readValidatedJson(filePath, SubmissionManifestSchema);
+  }
+
+  async writeSubmissionManifest(
+    submissionsDir: string,
+    manifest: SubmissionManifest,
+  ): Promise<void> {
+    const validated = SubmissionManifestSchema.parse(manifest);
+    await atomicWriteJson(path.join(submissionsDir, SUBMISSION_MANIFEST_FILE_NAME), validated);
   }
 
   async readTestCases(testsDir: string, kind: 'examples' | 'custom'): Promise<TestSuiteFile> {

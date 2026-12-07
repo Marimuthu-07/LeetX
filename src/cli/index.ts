@@ -2,11 +2,17 @@
 import chalk from 'chalk';
 import { Command } from 'commander';
 import { LeetxError } from '../core/errors.js';
+import { registerApproachCommand } from './commands/approach.js';
 import { registerConfigCommand } from './commands/config.js';
 import { registerDoctorCommand } from './commands/doctor.js';
+import { registerEditCommand } from './commands/edit.js';
 import { registerInitCommand } from './commands/init.js';
 import { registerListCommand } from './commands/list.js';
+import { registerNoteCommand } from './commands/note.js';
 import { registerPickCommand } from './commands/pick.js';
+import { registerPromoteCommand } from './commands/promote.js';
+import { registerShowCommand } from './commands/show.js';
+import { registerStatusCommand } from './commands/status.js';
 
 export function createProgram(): Command {
   const program = new Command();
@@ -25,6 +31,12 @@ export function createProgram(): Command {
   registerDoctorCommand(program);
   registerPickCommand(program);
   registerListCommand(program);
+  registerShowCommand(program);
+  registerStatusCommand(program);
+  registerApproachCommand(program);
+  registerNoteCommand(program);
+  registerEditCommand(program);
+  registerPromoteCommand(program);
 
   return program;
 }

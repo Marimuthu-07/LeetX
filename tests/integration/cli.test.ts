@@ -98,5 +98,140 @@ describe('leetx CLI integration (built dist/cli/index.js)', () => {
     };
     expect(listJson.activeProblemId).toBe(1);
     expect(listJson.problems.map((p) => p.id)).toEqual([1, 704]);
+
+    // Phase 2: approaches (add multiple, add multiple languages, non-overwrite, list, remove confirmation)
+    const addBrute = await runCli(
+      ['approach', '1', 'add', '--name', 'brute-force', '--lang', 'java', '--time', 'O(n^2)', '--space', 'O(1)'],
+      ws,
+    );
+    expect(addBrute.exitCode).toBe(0);
+
+    const addHashJava = await runCli(
+      ['approach', '1', 'add', '--name', 'hashmap', '--lang', 'java', '--time', 'O(n)', '--space', 'O(n)', '--activate'],
+      ws,
+    );
+    expect(addHashJava.exitCode).toBe(0);
+
+    const addHashPy = await runCli(
+      ['approach', '1', 'add', '--name', 'hashmap', '--lang', 'python3'],
+      ws,
+    );
+    expect(addHashPy.exitCode).toBe(0);
+
+    const hashJavaFile = path.join(
+      ws,
+      'problems',
+      '0001-two-sum',
+      'approaches',
+      'hashmap',
+      'java',
+      'Solution.java',
+    );
+    await writeFile(hashJavaFile, 'class Solution { /* custom */ }\n', 'utf8');
+
+    // Never overwrite existing solution
+    const overwriteAttempt = await runCli(
+      ['approach', '1', 'add', '--name', 'hashmap', '--lang', 'java'],
+      ws,
+    );
+    expect(overwriteAttempt.exitCode).toBe(1);
+    expect(await readFile(hashJavaFile, 'utf8')).toBe('class Solution { /* custom */ }\n');
+
+    // Never delete an approach without explicit confirmation
+    const removeNoConfirm = await runCli(
+      ['approach', '1', 'remove', '--name', 'brute-force'],
+      ws,
+    );
+    expect(removeNoConfirm.exitCode).toBe(1);
+
+    const listApproachesBefore = await runCli(['approach', '1', 'list', '--json'], ws);
+    expect(listApproachesBefore.exitCode).toBe(0);
+    const approachesBeforeJson = JSON.parse(listApproachesBefore.stdout) as {
+      approaches: Array<{ name: string }>;
+    };
+    expect(approachesBeforeJson.approaches.map((a) => a.name)).toEqual(['brute-force', 'hashmap']);
+
+    const removeConfirmed = await runCli(
+      ['approach', '1', 'remove', '--name', 'brute-force', '--yes'],
+      ws,
+    );
+    expect(removeConfirmed.exitCode).toBe(0);
+
+    // Edit path resolution, notes, show, status, and promote
+    const editRes = await runCli(
+      ['edit', '1', '--approach', 'hashmap', '--lang', 'python3', '--print-path'],
+      ws,
+    );
+    expect(editRes.exitCode).toBe(0);
+    expect(editRes.stdout.trim()).toContain(path.join('hashmap', 'python3', 'solution.py'));
+
+    const noteAppend = await runCli(['note', '1', '--append', 'Use map complement check'], ws);
+    expect(noteAppend.exitCode).toBe(0);
+    const noteShow = await runCli(['note', '1', '--show'], ws);
+    expect(noteShow.exitCode).toBe(0);
+    expect(noteShow.stdout).toContain('My personal notes');
+    expect(noteShow.stdout).toContain('Use map complement check');
+
+    const promoteRes = await runCli(
+      ['promote', '1', '--approach', 'hashmap', '--lang', 'java'],
+      ws,
+    );
+    expect(promoteRes.exitCode).toBe(0);
+    const submissionJavaFile = path.join(
+      ws,
+      'problems',
+      '0001-two-sum',
+      'submissions',
+      'java',
+      'Solution.java',
+    );
+    expect(await readFile(submissionJavaFile, 'utf8')).toBe('class Solution { /* custom */ }\n');
+
+    // Never overwrite existing submission without --force + explicit confirmation
+    const rePromoteNoForce = await runCli(
+      ['promote', '1', '--approach', 'hashmap', '--lang', 'java'],
+      ws,
+    );
+    expect(rePromoteNoForce.exitCode).toBe(1);
+
+    // --force without --yes in non-TTY must still refuse to overwrite
+    const rePromoteForceNoYes = await runCli(
+      ['promote', '1', '--approach', 'hashmap', '--lang', 'java', '--force'],
+      ws,
+    );
+    expect(rePromoteForceNoYes.exitCode).toBe(1);
+
+    // Reject traversal approach identifiers in CLI
+    const badApproachCli = await runCli(
+      ['approach', '1', 'add', '--name', '../escape'],
+      ws,
+    );
+    expect(badApproachCli.exitCode).toBe(1);
+
+    // Reject empty/punctuation-only problem title in CLI
+    const badPickTitleCli = await runCli(
+      ['pick', '2', '--title', '---'],
+      ws,
+    );
+    expect(badPickTitleCli.exitCode).toBe(1);
+
+    const showRes = await runCli(['show', '1', '--json'], ws);
+    expect(showRes.exitCode).toBe(0);
+    const showJson = JSON.parse(showRes.stdout) as {
+      approaches: Array<{ name: string }>;
+      submissions: Array<{ languageId: string; approachName: string }>;
+    };
+    expect(showJson.approaches.map((a) => a.name)).toEqual(['hashmap']);
+    expect(showJson.submissions).toHaveLength(1);
+
+    const statusRes = await runCli(['status', '--json'], ws);
+    expect(statusRes.exitCode).toBe(0);
+    const statusJson = JSON.parse(statusRes.stdout) as {
+      totalProblems: number;
+      byStatus: { in_progress: number; unstarted: number };
+    };
+    expect(statusJson.totalProblems).toBe(2);
+    expect(statusJson.byStatus.in_progress).toBe(1);
+    expect(statusJson.byStatus.unstarted).toBe(1);
   });
 });

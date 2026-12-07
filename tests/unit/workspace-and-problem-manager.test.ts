@@ -1,8 +1,13 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { ConfigValidationError, ConflictError } from '../../src/core/errors.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  ConfigValidationError,
+  ConflictError,
+  InvalidIdentifierError,
+  StorageCorruptionError,
+} from '../../src/core/errors.js';
 import { ProblemManager } from '../../src/core/problem-manager.js';
 import { WorkspaceManager } from '../../src/core/workspace-manager.js';
 import { pathExists } from '../../src/storage/atomic-fs.js';
@@ -117,5 +122,72 @@ describe('WorkspaceManager & ProblemManager', () => {
     expect(report.hasErrors).toBe(false);
     expect(report.checks.some((c) => c.name === 'Node.js' && c.status === 'ok')).toBe(true);
     expect(report.checks.some((c) => c.name === 'Workspace' && c.status === 'ok')).toBe(true);
+  });
+
+  it('rejects empty/unsafe problem titles or slugs and directory collisions without mutating state', async () => {
+    const root = await makeTempWorkspace();
+    const storage = new JsonStorageBackend(root);
+    const workspace = new WorkspaceManager(root, storage);
+    const problems = new ProblemManager(root, storage);
+
+    await workspace.initWorkspace();
+
+    await expect(problems.pickProblem({ id: 1, title: '---' })).rejects.toThrow(
+      InvalidIdentifierError,
+    );
+    await expect(problems.pickProblem({ id: 1, title: '   ' })).rejects.toThrow(
+      InvalidIdentifierError,
+    );
+    await expect(problems.pickProblem({ id: 1, slug: '../evil' })).rejects.toThrow(
+      InvalidIdentifierError,
+    );
+    expect((await storage.readState()).activeProblemId).toBeNull();
+
+    // Unrecognized directory colliding on generated directory name (no problem.json)
+    const unrecognizedDir = path.join(root, 'problems', '0001-two-sum');
+    await mkdir(unrecognizedDir, { recursive: true });
+    const keeper = path.join(unrecognizedDir, 'user-file.txt');
+    await writeFile(keeper, 'precious', 'utf8');
+
+    await expect(problems.pickProblem({ id: 1, title: 'Two Sum' })).rejects.toThrow(ConflictError);
+    // Even with a different title, ID prefix collision on 0001-* must fail safely
+    await expect(problems.pickProblem({ id: 1, title: 'Other Title' })).rejects.toThrow(
+      ConflictError,
+    );
+    expect(await readFile(keeper, 'utf8')).toBe('precious');
+    expect((await storage.readState()).activeProblemId).toBeNull();
+
+    // Malformed problem.json inside an existing directory must also fail safely without overwrite
+    const corruptDir = path.join(root, 'problems', '0002-broken');
+    await mkdir(corruptDir, { recursive: true });
+    await writeFile(path.join(corruptDir, 'problem.json'), '{broken', 'utf8');
+    await expect(problems.pickProblem({ id: 2, title: 'Broken' })).rejects.toThrow(
+      StorageCorruptionError,
+    );
+    expect(await readFile(path.join(corruptDir, 'problem.json'), 'utf8')).toBe('{broken');
+    expect((await storage.readState()).activeProblemId).toBeNull();
+  });
+
+  it('rolls back newly created problem directory if initialization fails before state update', async () => {
+    const root = await makeTempWorkspace();
+    const storage = new JsonStorageBackend(root);
+    const workspace = new WorkspaceManager(root, storage);
+    const problems = new ProblemManager(root, storage);
+
+    await workspace.initWorkspace();
+
+    const spyState = vi
+      .spyOn(storage, 'writeState')
+      .mockRejectedValueOnce(new Error('Simulated state failure'));
+
+    await expect(problems.pickProblem({ id: 10, title: 'Regular Expression Matching' })).rejects.toThrow(
+      'Simulated state failure',
+    );
+    spyState.mockRestore();
+
+    expect(await pathExists(path.join(root, 'problems', '0010-regular-expression-matching'))).toBe(
+      false,
+    );
+    expect((await storage.readState()).activeProblemId).toBeNull();
   });
 });

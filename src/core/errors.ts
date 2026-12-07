@@ -45,3 +45,27 @@ export class ProblemNotFoundError extends LeetxError {
     super('PROBLEM_NOT_FOUND', `Problem "${identifier}" was not found in this workspace.`);
   }
 }
+
+export class ApproachNotFoundError extends LeetxError {
+  constructor(problemId: number, approachName: string) {
+    super(
+      'APPROACH_NOT_FOUND',
+      `Approach "${approachName}" was not found for problem #${problemId}.`,
+    );
+  }
+}
+
+export class UnsupportedLanguageError extends LeetxError {
+  constructor(language: string) {
+    super(
+      'UNSUPPORTED_LANGUAGE',
+      `Unsupported language "${language}". Supported languages: java, python3, cpp, c, javascript, typescript, csharp, go.`,
+    );
+  }
+}
+
+export class InvalidIdentifierError extends LeetxError {
+  constructor(kind: string, value: string, reason: string) {
+    super('INVALID_IDENTIFIER', `Invalid ${kind} identifier "${value}": ${reason}`);
+  }
+}

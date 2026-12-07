@@ -5,7 +5,15 @@ import {
   ProblemMetadataSchema,
   WorkspaceConfigSchema,
 } from '../../src/config/schema.js';
-import { formatProblemDirName, resolveProblemSubdirs, slugify } from '../../src/utils/paths.js';
+import { InvalidIdentifierError } from '../../src/core/errors.js';
+import {
+  formatProblemDirName,
+  formatValidatedProblemDirName,
+  resolveProblemSubdirs,
+  slugify,
+  validateApproachName,
+  validateProblemSlugInput,
+} from '../../src/utils/paths.js';
 
 describe('path helpers', () => {
   it('slugifies titles consistently', () => {
@@ -32,6 +40,62 @@ describe('path helpers', () => {
     expect(subdirs.approachesDir).toBe(path.join('/tmp/ws/problems/0001-two-sum', 'my-approaches'));
     expect(subdirs.submissionsDir).toBe(path.join('/tmp/ws/problems/0001-two-sum', 'my-submissions'));
     expect(subdirs.testsDir).toBe(path.join('/tmp/ws/problems/0001-two-sum', 'my-tests'));
+  });
+
+  it('validates approach names strictly and rejects traversal/unsafe characters', () => {
+    expect(validateApproachName('hashmap')).toBe('hashmap');
+    expect(validateApproachName('brute-force')).toBe('brute-force');
+    expect(validateApproachName('Brute Force')).toBe('brute-force');
+    expect(validateApproachName('hash_map')).toBe('hash-map');
+
+    const invalidInputs = [
+      '',
+      '   ',
+      '.',
+      '..',
+      '../evil',
+      'a/b',
+      'a\\b',
+      'foo/../bar',
+      'a.b',
+      '.hidden',
+      '-leading',
+      'trailing-',
+      'a--b',
+      'bad$name',
+      'bad\0name',
+    ];
+    for (const bad of invalidInputs) {
+      expect(() => validateApproachName(bad)).toThrow(InvalidIdentifierError);
+    }
+  });
+
+  it('validates problem slugs strictly without breaking slugify() compatibility', () => {
+    expect(validateProblemSlugInput({ id: 1, title: 'Two Sum' })).toEqual({
+      title: 'Two Sum',
+      slug: 'two-sum',
+    });
+    expect(validateProblemSlugInput({ id: 15, title: '3Sum (Medium)' })).toEqual({
+      title: '3Sum (Medium)',
+      slug: '3sum-medium',
+    });
+    expect(validateProblemSlugInput({ id: 42 })).toEqual({
+      title: 'Problem 42',
+      slug: 'problem-42',
+    });
+    expect(formatValidatedProblemDirName(1, 'two-sum')).toBe('0001-two-sum');
+
+    expect(() => validateProblemSlugInput({ id: 1, title: '' })).toThrow(InvalidIdentifierError);
+    expect(() => validateProblemSlugInput({ id: 1, title: '   ' })).toThrow(InvalidIdentifierError);
+    expect(() => validateProblemSlugInput({ id: 1, title: '---' })).toThrow(InvalidIdentifierError);
+    expect(() => validateProblemSlugInput({ id: 1, title: '../..' })).toThrow(
+      InvalidIdentifierError,
+    );
+    expect(() => validateProblemSlugInput({ id: 1, slug: '../escape' })).toThrow(
+      InvalidIdentifierError,
+    );
+    expect(() => validateProblemSlugInput({ id: 1, slug: 'a.b' })).toThrow(InvalidIdentifierError);
+    expect(() => validateProblemSlugInput({ id: 1, slug: '' })).toThrow(InvalidIdentifierError);
   });
 });
 

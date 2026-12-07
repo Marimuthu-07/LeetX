@@ -10,6 +10,7 @@ export const NOTES_FILE_NAME = 'notes.md';
 export const EXAMPLES_TEST_FILE_NAME = 'examples.json';
 export const CUSTOM_TEST_FILE_NAME = 'custom.json';
 export const TEST_RESULTS_FILE_NAME = 'results.json';
+export const SUBMISSION_MANIFEST_FILE_NAME = 'manifest.json';
 
 export const CURRENT_SCHEMA_VERSION = 1 as const;
 
