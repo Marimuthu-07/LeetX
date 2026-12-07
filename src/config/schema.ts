@@ -1,0 +1,186 @@
+import { z } from 'zod';
+import {
+  CURRENT_SCHEMA_VERSION,
+  DEFAULT_DIRECTORY_CONFIG,
+  DEFAULT_ENABLED_LANGUAGES,
+  DEFAULT_PROBLEM_ID_PAD_WIDTH,
+  DEFAULT_TEST_TIMEOUT_MS,
+} from './defaults.js';
+
+export const IsoTimestampSchema = z.string().datetime({ offset: true });
+
+export const DifficultySchema = z.enum(['easy', 'medium', 'hard']);
+
+export const DirectoryLayoutSchema = z.object({
+  problemsDir: z.string().min(1).default(DEFAULT_DIRECTORY_CONFIG.problemsDir),
+  approachesDir: z.string().min(1).default(DEFAULT_DIRECTORY_CONFIG.approachesDir),
+  submissionsDir: z.string().min(1).default(DEFAULT_DIRECTORY_CONFIG.submissionsDir),
+  testsDir: z.string().min(1).default(DEFAULT_DIRECTORY_CONFIG.testsDir),
+});
+
+export const WorkspaceConfigSchema = z.object({
+  schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),
+  workspaceName: z.string().min(1).default('LeetX'),
+  defaultLanguage: z.string().min(1).default('java'),
+  defaultProvider: z.enum(['local', 'leetcode']).default('local'),
+  editor: z.string().min(1).optional(),
+  problemIdPadWidth: z.number().int().min(1).max(8).default(DEFAULT_PROBLEM_ID_PAD_WIDTH),
+  testTimeoutMs: z.number().int().min(100).max(120_000).default(DEFAULT_TEST_TIMEOUT_MS),
+  directories: DirectoryLayoutSchema.default(DEFAULT_DIRECTORY_CONFIG),
+  createdAt: IsoTimestampSchema,
+  updatedAt: IsoTimestampSchema,
+});
+
+export const LanguageEntryConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  compilerPath: z.string().min(1).optional(),
+  runtimePath: z.string().min(1).optional(),
+  formatterPath: z.string().min(1).optional(),
+  compileFlags: z.array(z.string()).default([]),
+});
+
+export const LanguagesConfigSchema = z.object({
+  schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),
+  enabled: z.array(z.string().min(1)).default([...DEFAULT_ENABLED_LANGUAGES]),
+  languages: z.record(z.string().min(1), LanguageEntryConfigSchema).default({}),
+  updatedAt: IsoTimestampSchema,
+});
+
+export const WorkspaceStateSchema = z.object({
+  schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),
+  activeProblemId: z.number().int().positive().nullable().default(null),
+  activeApproach: z.string().min(1).nullable().default(null),
+  activeLanguage: z.string().min(1).nullable().default(null),
+  lastDoctorRunAt: IsoTimestampSchema.nullable().default(null),
+  updatedAt: IsoTimestampSchema,
+});
+
+export const MethodParameterSchema = z.object({
+  name: z.string().min(1),
+  type: z.string().min(1),
+});
+
+export const ProblemSignatureSchema = z.object({
+  kind: z.enum(['function', 'design']),
+  className: z.string().min(1).optional(),
+  methodName: z.string().min(1),
+  params: z.array(MethodParameterSchema),
+  returnType: z.string().min(1),
+});
+
+export const ProblemSourceSchema = z.object({
+  provider: z.string().min(1),
+  url: z.string().url().optional(),
+  isPaidOnly: z.boolean().default(false),
+  fetchedAt: IsoTimestampSchema.optional(),
+});
+
+export const RevisionMetadataSchema = z.object({
+  count: z.number().int().nonnegative().default(0),
+  confidence: z.number().int().min(1).max(5).nullable().default(null),
+  lastReviewedAt: IsoTimestampSchema.nullable().default(null),
+  dueAt: IsoTimestampSchema.nullable().default(null),
+});
+
+export const ProblemStatusSchema = z.enum(['unstarted', 'in_progress', 'solved', 'revisit']);
+
+export const ProblemMetadataSchema = z.object({
+  schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),
+  id: z.number().int().positive(),
+  frontendId: z.string().min(1),
+  slug: z.string().min(1).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+  title: z.string().min(1),
+  difficulty: DifficultySchema,
+  tags: z.array(z.string().min(1)).default([]),
+  source: ProblemSourceSchema,
+  constraints: z.array(z.string()).default([]),
+  signature: ProblemSignatureSchema.optional(),
+  starterSnippets: z.record(z.string().min(1), z.string()).default({}),
+  status: ProblemStatusSchema.default('unstarted'),
+  activeApproach: z.string().min(1).nullable().default(null),
+  revision: RevisionMetadataSchema.default({
+    count: 0,
+    confidence: null,
+    lastReviewedAt: null,
+    dueAt: null,
+  }),
+  createdAt: IsoTimestampSchema,
+  updatedAt: IsoTimestampSchema,
+});
+
+export const ApproachLanguageStateSchema = z.object({
+  entryFile: z.string().min(1),
+  status: z.enum(['stub', 'wip', 'passing', 'submitted']).default('stub'),
+  lastTestedAt: IsoTimestampSchema.optional(),
+  lastRunSummary: z
+    .object({
+      passed: z.number().int().nonnegative(),
+      total: z.number().int().nonnegative(),
+      maxDurationMs: z.number().nonnegative(),
+    })
+    .optional(),
+  leetcodeAccepted: z.boolean().default(false),
+});
+
+export const ComplexitySchema = z.object({
+  time: z.string().min(1),
+  space: z.string().min(1),
+  notes: z.string().optional(),
+});
+
+export const ApproachMetadataSchema = z.object({
+  schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),
+  name: z.string().min(1).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+  displayName: z.string().min(1),
+  summary: z.string().default(''),
+  pattern: z.string().optional(),
+  complexity: ComplexitySchema.optional(),
+  languages: z.record(z.string().min(1), ApproachLanguageStateSchema).default({}),
+  mistakes: z.array(z.string()).default([]),
+  isSubmissionCandidate: z.boolean().default(false),
+  createdAt: IsoTimestampSchema,
+  updatedAt: IsoTimestampSchema,
+});
+
+export const ComparisonModeSchema = z.enum([
+  'exact',
+  'unordered_array',
+  'float_tolerance',
+  'custom_json',
+]);
+
+export const TestCaseSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().optional(),
+  args: z.array(z.unknown()),
+  expected: z.unknown(),
+  comparisonMode: ComparisonModeSchema.default('exact'),
+});
+
+export const TestSuiteFileSchema = z.object({
+  schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),
+  cases: z.array(TestCaseSchema).default([]),
+});
+
+export const TestRunRecordSchema = z.object({
+  schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),
+  approachName: z.string().min(1),
+  languageId: z.string().min(1),
+  suiteKind: z.enum(['examples', 'custom', 'all']),
+  passedCount: z.number().int().nonnegative(),
+  totalCount: z.number().int().nonnegative(),
+  totalDurationMs: z.number().nonnegative(),
+  ranAt: IsoTimestampSchema,
+});
+
+export type DirectoryLayout = z.infer<typeof DirectoryLayoutSchema>;
+export type WorkspaceConfig = z.infer<typeof WorkspaceConfigSchema>;
+export type LanguageEntryConfig = z.infer<typeof LanguageEntryConfigSchema>;
+export type LanguagesConfig = z.infer<typeof LanguagesConfigSchema>;
+export type WorkspaceState = z.infer<typeof WorkspaceStateSchema>;
+export type ProblemMetadata = z.infer<typeof ProblemMetadataSchema>;
+export type ApproachMetadata = z.infer<typeof ApproachMetadataSchema>;
+export type TestSuiteFile = z.infer<typeof TestSuiteFileSchema>;
+export type TestRunRecord = z.infer<typeof TestRunRecordSchema>;
+export type Difficulty = z.infer<typeof DifficultySchema>;
+export type ProblemStatus = z.infer<typeof ProblemStatusSchema>;

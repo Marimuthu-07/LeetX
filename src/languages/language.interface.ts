@@ -1,0 +1,96 @@
+export type LanguageId =
+  | 'java'
+  | 'python3'
+  | 'cpp'
+  | 'c'
+  | 'javascript'
+  | 'typescript'
+  | 'csharp'
+  | 'go'
+  | (string & {});
+
+export interface LanguageCapabilities {
+  readonly compiled: boolean;
+  readonly localExecution: boolean;
+  readonly leetcodeSubmission: boolean;
+  readonly formatter: boolean;
+}
+
+export interface ToolchainStatus {
+  readonly languageId: LanguageId;
+  readonly available: boolean;
+  readonly runtimePath?: string | undefined;
+  readonly compilerPath?: string | undefined;
+  readonly version?: string | undefined;
+  readonly formatterPath?: string | undefined;
+  readonly missingTools: readonly string[];
+  readonly notes?: string | undefined;
+}
+
+export interface MethodParameter {
+  readonly name: string;
+  readonly type: string;
+}
+
+export interface ProblemSignature {
+  readonly kind: 'function' | 'design';
+  readonly className?: string | undefined;
+  readonly methodName: string;
+  readonly params: readonly MethodParameter[];
+  readonly returnType: string;
+}
+
+export interface HarnessRequest {
+  readonly solutionFile: string;
+  readonly signature: ProblemSignature;
+  readonly testCasesPath: string;
+  readonly workDir: string;
+}
+
+export interface GeneratedHarness {
+  readonly entryFile: string;
+  readonly extraFiles: readonly string[];
+}
+
+export interface CompileResult {
+  readonly success: boolean;
+  readonly artifactPath?: string | undefined;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly durationMs: number;
+  readonly diagnosticSummary?: string | undefined;
+}
+
+export interface ExecuteRequest {
+  readonly artifactOrSourcePath: string;
+  readonly workDir: string;
+  readonly stdin?: string | undefined;
+  readonly timeoutMs: number;
+  readonly maxOutputBytes: number;
+}
+
+export interface ExecuteResult {
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly timedOut: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly durationMs: number;
+}
+
+export interface LanguageAdapter {
+  readonly id: LanguageId;
+  readonly displayName: string;
+  readonly fileExtension: string;
+  readonly defaultEntryFile: string;
+  readonly leetcodeSlug: string | null;
+  readonly capabilities: LanguageCapabilities;
+
+  detectRuntime(): Promise<ToolchainStatus>;
+  generateStarter(signature?: ProblemSignature): string;
+  generateHarness(request: HarnessRequest): Promise<GeneratedHarness>;
+  compile?(sourceFiles: readonly string[], outDir: string): Promise<CompileResult>;
+  execute(request: ExecuteRequest): Promise<ExecuteResult>;
+  format?(filePath: string): Promise<void>;
+  classifyError(stderr: string, exitCode: number | null): 'compile' | 'runtime' | 'timeout' | 'unknown';
+}
