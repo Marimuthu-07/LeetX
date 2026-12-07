@@ -1,0 +1,180 @@
+import chalk from 'chalk';
+import type { Command } from 'commander';
+import type { ComparisonMode } from '../../config/schema.js';
+import { ConfigValidationError } from '../../core/errors.js';
+import type { TestSuiteKind } from '../../core/test-case-manager.js';
+import { createCliContext } from '../context.js';
+import { confirmExplicitly } from '../prompts/confirm.js';
+
+export interface TestAddOptions {
+  args: string;
+  expected: string;
+  name?: string;
+  suite?: string;
+  mode?: string;
+}
+
+export interface TestListOptions {
+  suite?: string;
+  json?: boolean;
+}
+
+export interface TestRemoveOptions {
+  case: string;
+  suite?: string;
+  yes?: boolean;
+}
+
+function parseSuiteKind(raw?: string): TestSuiteKind | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (raw === 'examples' || raw === 'custom') {
+    return raw;
+  }
+  throw new ConfigValidationError(`Invalid suite "${raw}". Expected "examples" or "custom".`);
+}
+
+export function registerTestCommand(program: Command): void {
+  const testCmd = program
+    .command('test')
+    .description('Manage test cases for a problem');
+
+  testCmd
+    .command('add [id]')
+    .description('Add a test case to a problem suite (examples or custom)')
+    .requiredOption('--args <json>', 'JSON array of arguments matching the problem signature')
+    .requiredOption('--expected <json>', 'Expected return value as JSON')
+    .option('-n, --name <name>', 'Optional descriptive test case name')
+    .option('-s, --suite <suite>', 'Target suite (examples or custom)', 'examples')
+    .option(
+      '-m, --mode <mode>',
+      'Comparison mode (exact, unordered_array, float_tolerance)',
+      'exact',
+    )
+    .action(async (id: string | undefined, options: TestAddOptions, cmd: Command) => {
+      const globalOpts = cmd.optsWithGlobals<{ workspace?: string }>();
+      const ctx = createCliContext(globalOpts.workspace);
+      const suite = parseSuiteKind(options.suite) ?? 'examples';
+
+      const result = await ctx.testCaseManager.addTestCase({
+        problemIdentifier: id,
+        argsJson: options.args,
+        expectedJson: options.expected,
+        name: options.name,
+        suite,
+        mode: options.mode as ComparisonMode | undefined,
+      });
+
+      if (result.warning) {
+        console.log(chalk.yellow(`Warning: ${result.warning}`));
+      }
+
+      const nameLabel = result.testCase.name ? ` (${result.testCase.name})` : '';
+      console.log(
+        chalk.green(
+          `Added test case "${result.testCase.id}"${nameLabel} to ${result.suiteKind} suite for #${result.problem.id} ${result.problem.title}`,
+        ),
+      );
+      console.log(`  args:     ${JSON.stringify(result.testCase.args)}`);
+      console.log(`  expected: ${JSON.stringify(result.testCase.expected)}`);
+      console.log(`  mode:     ${result.testCase.comparisonMode}`);
+    });
+
+  testCmd
+    .command('list [id]')
+    .description('List test cases for a problem')
+    .option('-s, --suite <suite>', 'Filter suite (examples, custom, or all)', 'all')
+    .option('--json', 'Output raw JSON')
+    .action(async (id: string | undefined, options: TestListOptions, cmd: Command) => {
+      const globalOpts = cmd.optsWithGlobals<{ workspace?: string }>();
+      const ctx = createCliContext(globalOpts.workspace);
+
+      const suiteOpt = options.suite ?? 'all';
+      if (suiteOpt !== 'all' && suiteOpt !== 'examples' && suiteOpt !== 'custom') {
+        throw new ConfigValidationError(
+          `Invalid suite "${suiteOpt}". Expected "examples", "custom", or "all".`,
+        );
+      }
+
+      const result = await ctx.testCaseManager.listTestCases(id, suiteOpt);
+
+      if (options.json) {
+        console.log(
+          JSON.stringify(
+            {
+              problemId: result.problem.id,
+              signature: result.problem.signature ?? null,
+              examples: result.examples,
+              custom: result.custom,
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
+      const total = result.examples.length + result.custom.length;
+      if (total === 0) {
+        console.log(
+          chalk.yellow(
+            `No test cases found for #${result.problem.id} ${result.problem.title}. Run "leetx test add ${result.problem.id} --args ... --expected ..." to add one.`,
+          ),
+        );
+        return;
+      }
+
+      console.log(chalk.bold(`Test Cases for #${result.problem.id} ${result.problem.title} (${total})`));
+      for (const [suiteLabel, cases] of [
+        ['examples', result.examples],
+        ['custom', result.custom],
+      ] as const) {
+        if (cases.length === 0) {
+          continue;
+        }
+        console.log(`  ${suiteLabel} (${cases.length}):`);
+        for (const testCase of cases) {
+          const title = testCase.name ? ` (${testCase.name})` : '';
+          console.log(
+            `    - ${testCase.id}${title} [${testCase.comparisonMode}]: args=${JSON.stringify(testCase.args)} -> expected=${JSON.stringify(testCase.expected)}`,
+          );
+        }
+      }
+    });
+
+  testCmd
+    .command('remove [id]')
+    .description('Remove a test case by ID (requires confirmation)')
+    .requiredOption('-c, --case <caseId>', 'Test case ID to remove (e.g. ex-1, cu-1)')
+    .option('-s, --suite <suite>', 'Optional suite hint (examples or custom)')
+    .option('-y, --yes', 'Confirm removal non-interactively')
+    .action(async (id: string | undefined, options: TestRemoveOptions, cmd: Command) => {
+      const globalOpts = cmd.optsWithGlobals<{ workspace?: string }>();
+      const ctx = createCliContext(globalOpts.workspace);
+      const suite = parseSuiteKind(options.suite);
+
+      const located = await ctx.testCaseManager.findTestCaseLocation(id, options.case, suite);
+      const confirmed = await confirmExplicitly(
+        `Permanently remove test case "${located.testCase.id}" from ${located.suiteKind} suite for problem #${located.problem.id}?`,
+        { yes: options.yes },
+      );
+      if (!confirmed) {
+        console.log(chalk.yellow('Removal cancelled. Test case was kept untouched.'));
+        process.exitCode = 1;
+        return;
+      }
+
+      const removed = await ctx.testCaseManager.removeTestCase({
+        problemIdentifier: located.problem.id,
+        caseId: located.testCase.id,
+        suite: located.suiteKind,
+      });
+
+      console.log(
+        chalk.green(
+          `Removed test case "${removed.removedCase.id}" from ${removed.suiteKind} suite for #${removed.problem.id}.`,
+        ),
+      );
+    });
+}

@@ -72,3 +72,9 @@ export class InvalidIdentifierError extends LeetxError {
     super('INVALID_IDENTIFIER', `Invalid ${kind} identifier "${value}": ${reason}`);
   }
 }
+
+export class TestCaseNotFoundError extends LeetxError {
+  constructor(problemId: number, caseId: string) {
+    super('TEST_CASE_NOT_FOUND', `Test case "${caseId}" was not found for problem #${problemId}.`);
+  }
+}

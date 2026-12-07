@@ -174,10 +174,25 @@ export const TestCaseSchema = z.object({
   comparisonMode: ComparisonModeSchema.default('exact'),
 });
 
-export const TestSuiteFileSchema = z.object({
-  schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),
-  cases: z.array(TestCaseSchema).default([]),
-});
+export const TestSuiteFileSchema = z
+  .object({
+    schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),
+    lastCaseNumber: z.number().int().nonnegative().optional(),
+    cases: z.array(TestCaseSchema).default([]),
+  })
+  .superRefine((suite, ctx) => {
+    const seen = new Set<string>();
+    suite.cases.forEach((testCase, index) => {
+      if (seen.has(testCase.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['cases', index, 'id'],
+          message: `Duplicate test case id "${testCase.id}".`,
+        });
+      }
+      seen.add(testCase.id);
+    });
+  });
 
 export const TestRunRecordSchema = z.object({
   schemaVersion: z.literal(CURRENT_SCHEMA_VERSION).default(CURRENT_SCHEMA_VERSION),

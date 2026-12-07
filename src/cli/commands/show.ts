@@ -32,6 +32,12 @@ export function registerShowCommand(program: Command): void {
       console.log(
         `  Tests:      ${details.exampleTestCount} example(s), ${details.customTestCount} custom`,
       );
+      if (metadata.signature) {
+        const params = metadata.signature.params.map((p) => `${p.name}:${p.type}`).join(', ');
+        console.log(
+          `  Signature:  ${metadata.signature.className ?? 'Solution'}.${metadata.signature.methodName}(${params}) -> ${metadata.signature.returnType}`,
+        );
+      }
 
       if (metadata.constraints.length > 0) {
         console.log('  Constraints:');

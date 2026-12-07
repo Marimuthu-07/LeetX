@@ -393,6 +393,11 @@ export class ProblemManager {
     return { problem, notesPath };
   }
 
+  async resolveProblemOrActive(identifier?: number | string): Promise<StoredProblemRecord> {
+    const resolvedId = await this.resolveIdentifierOrActive(identifier);
+    return this.resolveProblem(resolvedId);
+  }
+
   private async resolveIdentifierOrActive(identifier?: number | string): Promise<number | string> {
     if (identifier !== undefined) {
       return identifier;
