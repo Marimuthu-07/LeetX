@@ -14,6 +14,11 @@ import {
   type WorkspaceState,
 } from '../config/schema.js';
 import { resolveLanguageDescriptor } from '../languages/catalog.js';
+import {
+  createDefaultLanguageRegistry,
+  type LanguageRegistry,
+  type LanguageStatusEntry,
+} from '../languages/registry.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
 import { ensureDir, pathExists } from '../storage/atomic-fs.js';
 import {
@@ -58,6 +63,7 @@ export interface DoctorReport {
   readonly workspaceRoot: string;
   readonly checkedAt: string;
   readonly checks: readonly DoctorCheck[];
+  readonly languages: readonly LanguageStatusEntry[];
   readonly hasErrors: boolean;
   readonly hasWarnings: boolean;
 }
@@ -65,10 +71,16 @@ export interface DoctorReport {
 export class WorkspaceManager {
   private readonly workspaceRoot: string;
   private readonly storage: StorageBackend;
+  private readonly languageRegistry: LanguageRegistry;
 
-  constructor(workspaceRoot: string, storage: StorageBackend) {
+  constructor(
+    workspaceRoot: string,
+    storage: StorageBackend,
+    languageRegistry: LanguageRegistry = createDefaultLanguageRegistry(),
+  ) {
     this.workspaceRoot = path.resolve(workspaceRoot);
     this.storage = storage;
+    this.languageRegistry = languageRegistry;
   }
 
   async isInitialized(): Promise<boolean> {
@@ -322,120 +334,61 @@ export class WorkspaceManager {
       }
     }
 
-    // 4. Language toolchain probes
-    checks.push(...(await this.probeToolchains()));
+    // 4. Language toolchain probes via unified LanguageRegistry
+    const languages = await this.languageRegistry.detectAll();
+    for (const entry of languages) {
+      checks.push(this.formatLanguageDoctorCheck(entry));
+    }
 
     return {
       workspaceRoot: this.workspaceRoot,
       checkedAt,
       checks,
+      languages,
       hasErrors: checks.some((c) => c.status === 'error'),
       hasWarnings: checks.some((c) => c.status === 'warn'),
     };
   }
 
-  private async probeToolchains(): Promise<DoctorCheck[]> {
-    const results: DoctorCheck[] = [];
+  private formatLanguageDoctorCheck(entry: LanguageStatusEntry): DoctorCheck {
+    const execState = entry.executionVerified
+      ? 'execution verified'
+      : 'local execution: not implemented yet';
 
-    // Java (requires both java runtime and javac compiler)
-    const javaPath = await resolveExecutable('java');
-    const javacPath = await resolveExecutable('javac');
-    if (javaPath && javacPath) {
-      const ver = await runProcess(javacPath, ['-version'], { timeoutMs: 3000 });
-      results.push({
+    if (entry.toolchain.detected) {
+      const versions = entry.toolchain.tools
+        .filter((t) => t.ok && t.version)
+        .map((t) => t.version)
+        .join(', ');
+      const paths = entry.toolchain.tools
+        .filter((t) => t.ok && t.path)
+        .map((t) => t.path)
+        .join(', ');
+
+      return {
         category: 'toolchain',
-        name: 'Java',
+        name: entry.descriptor.displayName,
         status: 'ok',
-        message: (ver.stdout || ver.stderr).trim() || 'java + javac available',
-        details: `${javacPath}, ${javaPath}`,
-      });
-    } else if (javaPath) {
-      const ver = await runProcess(javaPath, ['-version'], { timeoutMs: 3000 });
-      const firstLine = (ver.stderr || ver.stdout).split(/\r?\n/)[0]?.trim() ?? 'JRE present';
-      results.push({
-        category: 'toolchain',
-        name: 'Java',
-        status: 'warn',
-        message: `Runtime found (${firstLine}), but javac compiler not found on PATH`,
-        details: javaPath,
-      });
-    } else {
-      results.push({
-        category: 'toolchain',
-        name: 'Java',
-        status: 'warn',
-        message: 'java and javac not found on PATH',
-      });
+        message: versions
+          ? `toolchain OK (${versions}), ${execState}`
+          : `toolchain OK, ${execState}`,
+        details: paths || undefined,
+      };
     }
 
-    // Python 3
-    results.push(await this.probeSimpleBinary('Python 3', ['python3', 'python'], ['--version']));
-    // C++
-    results.push(await this.probeSimpleBinary('C++', ['g++', 'clang++'], ['--version']));
-    // C
-    results.push(await this.probeSimpleBinary('C', ['gcc', 'clang'], ['--version']));
-    // JavaScript (Node)
-    results.push(await this.probeSimpleBinary('JavaScript (Node)', ['node'], ['--version']));
-    // TypeScript
-    results.push(await this.probeSimpleBinary('TypeScript', ['tsc'], ['--version']));
-    // Go
-    results.push(await this.probeSimpleBinary('Go', ['go'], ['version']));
-
-    // C# (.NET SDK check)
-    const dotnetPath = await resolveExecutable('dotnet');
-    if (!dotnetPath) {
-      results.push({
-        category: 'toolchain',
-        name: 'C# (.NET)',
-        status: 'warn',
-        message: 'dotnet not found on PATH',
-      });
-    } else {
-      const sdks = await runProcess(dotnetPath, ['--list-sdks'], { timeoutMs: 3000 });
-      const sdkLines = sdks.stdout
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
-      results.push({
-        category: 'toolchain',
-        name: 'C# (.NET)',
-        status: sdkLines.length > 0 ? 'ok' : 'warn',
-        message:
-          sdkLines.length > 0
-            ? `SDKs: ${sdkLines.join(', ')}`
-            : 'dotnet host found, but no .NET SDKs installed',
-        details: dotnetPath,
-      });
-    }
-
-    return results;
-  }
-
-  private async probeSimpleBinary(
-    label: string,
-    candidates: readonly string[],
-    versionArgs: readonly string[],
-  ): Promise<DoctorCheck> {
-    for (const candidate of candidates) {
-      const binPath = await resolveExecutable(candidate);
-      if (binPath) {
-        const res = await runProcess(binPath, versionArgs, { timeoutMs: 3000 });
-        const firstLine = (res.stdout || res.stderr).split(/\r?\n/)[0]?.trim() || 'available';
-        return {
-          category: 'toolchain',
-          name: label,
-          status: 'ok',
-          message: firstLine,
-          details: binPath,
-        };
-      }
-    }
+    const missingText = entry.toolchain.missing.join(', ') || entry.descriptor.id;
+    const noteText = entry.toolchain.notes ? ` — ${entry.toolchain.notes}` : '';
+    const seenPaths = entry.toolchain.tools
+      .filter((t) => t.path)
+      .map((t) => t.path)
+      .join(', ');
 
     return {
       category: 'toolchain',
-      name: label,
+      name: entry.descriptor.displayName,
       status: 'warn',
-      message: `${candidates.join(' / ')} not found on PATH`,
+      message: `toolchain not detected (missing: ${missingText}${noteText}), ${execState}`,
+      details: seenPaths || undefined,
     };
   }
 }

@@ -34,9 +34,31 @@ export function registerDoctorCommand(program: Command): void {
 
       console.log(chalk.bold(`LeetX Doctor (${report.workspaceRoot})`));
       for (const check of report.checks) {
+        if (check.category === 'toolchain') {
+          continue;
+        }
         const badge = formatStatusBadge(check.status);
         const details = check.details ? chalk.dim(` (${check.details})`) : '';
         console.log(`  ${badge} ${check.name.padEnd(20)} ${check.message}${details}`);
+      }
+
+      console.log(chalk.bold('  Languages (catalogued / toolchain / execution):'));
+      for (const lang of report.languages) {
+        const badge = formatStatusBadge(lang.toolchain.detected ? 'ok' : 'warn');
+        const catalogText = lang.catalogued ? 'catalogued' : 'not catalogued';
+        const toolText = lang.toolchain.detected
+          ? `toolchain detected (${lang.toolchain.tools
+              .filter((t) => t.ok && t.version)
+              .map((t) => t.version)
+              .join(', ') || 'ok'})`
+          : `toolchain not detected (missing: ${lang.toolchain.missing.join(', ')})`;
+        const execText = lang.executionVerified
+          ? chalk.green('execution verified')
+          : chalk.dim('local execution: not implemented yet');
+        const noteText = lang.toolchain.notes ? chalk.dim(` [${lang.toolchain.notes}]`) : '';
+        console.log(
+          `  ${badge} ${lang.descriptor.displayName.padEnd(16)} ${catalogText} | ${toolText} | ${execText}${noteText}`,
+        );
       }
 
       if (report.hasErrors) {

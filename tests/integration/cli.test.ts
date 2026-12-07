@@ -63,9 +63,25 @@ describe('leetx CLI integration (built dist/cli/index.js)', () => {
     // Doctor
     const doctorRes = await runCli(['doctor', '--json'], ws);
     expect(doctorRes.exitCode).toBe(0);
-    const doctorJson = JSON.parse(doctorRes.stdout) as { hasErrors: boolean; checks: unknown[] };
+    const doctorJson = JSON.parse(doctorRes.stdout) as {
+      hasErrors: boolean;
+      checks: unknown[];
+      languages: Array<{
+        catalogued: boolean;
+        executionVerified: boolean;
+        descriptor: { id: string };
+        toolchain: { detected: boolean };
+      }>;
+    };
     expect(doctorJson.hasErrors).toBe(false);
     expect(doctorJson.checks.length).toBeGreaterThan(0);
+    expect(doctorJson.languages).toHaveLength(8);
+    expect(doctorJson.languages.every((l) => l.catalogued && !l.executionVerified)).toBe(true);
+
+    const doctorTextRes = await runCli(['doctor'], ws);
+    expect(doctorTextRes.exitCode).toBe(0);
+    expect(doctorTextRes.stdout).toContain('local execution: not implemented yet');
+    expect(doctorTextRes.stdout.toLowerCase()).not.toContain('supported');
 
     // Pick problems
     const pick1 = await runCli(

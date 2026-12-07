@@ -20,6 +20,13 @@ export interface LanguageCapabilities {
   readonly formatter: boolean;
 }
 
+export interface ToolchainToolCheck {
+  readonly name: string;
+  readonly ok: boolean;
+  readonly path?: string | undefined;
+  readonly version?: string | undefined;
+}
+
 export interface ToolchainStatus {
   readonly languageId: LanguageId;
   readonly available: boolean;
@@ -28,6 +35,7 @@ export interface ToolchainStatus {
   readonly version?: string | undefined;
   readonly formatterPath?: string | undefined;
   readonly missingTools: readonly string[];
+  readonly tools?: readonly ToolchainToolCheck[] | undefined;
   readonly notes?: string | undefined;
 }
 
