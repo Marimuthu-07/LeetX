@@ -1,3 +1,5 @@
+import { SUPPORTED_LANGUAGES } from '../languages/catalog.js';
+
 export class LeetxError extends Error {
   readonly code: string;
   readonly exitCode: number;
@@ -57,9 +59,10 @@ export class ApproachNotFoundError extends LeetxError {
 
 export class UnsupportedLanguageError extends LeetxError {
   constructor(language: string) {
+    const supported = SUPPORTED_LANGUAGES.map((lang) => lang.id).join(', ');
     super(
       'UNSUPPORTED_LANGUAGE',
-      `Unsupported language "${language}". Supported languages: java, python3, cpp, c, javascript, typescript, csharp, go.`,
+      `Unsupported language "${language}". Supported languages: ${supported}.`,
     );
   }
 }

@@ -35,6 +35,12 @@ export function registerEditCommand(program: Command): void {
         return;
       }
 
+      await ctx.approachManager.activateContext(
+        resolved.problem.id,
+        resolved.approach.name,
+        resolved.language.id,
+      );
+
       console.log(
         chalk.green(
           `Resolved #${resolved.problem.id} [${resolved.approach.name} / ${resolved.language.id}]${resolved.created ? ' (created)' : ''}`,

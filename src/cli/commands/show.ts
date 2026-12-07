@@ -59,8 +59,9 @@ export function registerShowCommand(program: Command): void {
         console.log('    (none yet)');
       } else {
         for (const sub of details.submissions) {
+          const staleNote = sub.stale ? chalk.yellow(' [stale]') : '';
           console.log(
-            `    - ${sub.languageId}: ${sub.entryFile} (from approach "${sub.approachName}")`,
+            `    - ${sub.languageId}: ${sub.entryFile} (from approach "${sub.approachName}")${staleNote}`,
           );
         }
       }

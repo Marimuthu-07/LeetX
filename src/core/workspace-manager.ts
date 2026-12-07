@@ -7,11 +7,13 @@ import {
   DEFAULT_TEST_TIMEOUT_MS,
 } from '../config/defaults.js';
 import {
+  SafeDirectorySegmentSchema,
   WorkspaceConfigSchema,
   type LanguagesConfig,
   type WorkspaceConfig,
   type WorkspaceState,
 } from '../config/schema.js';
+import { resolveLanguageDescriptor } from '../languages/catalog.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
 import { ensureDir, pathExists } from '../storage/atomic-fs.js';
 import {
@@ -22,7 +24,7 @@ import {
   getStatePath,
 } from '../utils/paths.js';
 import { resolveExecutable, runProcess } from '../utils/process.js';
-import { ConfigValidationError, ConflictError } from './errors.js';
+import { ConfigValidationError, ConflictError, UnsupportedLanguageError } from './errors.js';
 
 export interface InitWorkspaceOptions {
   readonly workspaceName?: string | undefined;
@@ -81,19 +83,30 @@ export class WorkspaceManager {
       );
     }
 
+    const rawLanguage = options.defaultLanguage ?? 'java';
+    const languageDescriptor = resolveLanguageDescriptor(rawLanguage);
+    if (!languageDescriptor) {
+      throw new UnsupportedLanguageError(rawLanguage);
+    }
+
     const now = new Date().toISOString();
-    const problemsDirRel = options.problemsDir ?? DEFAULT_DIRECTORY_CONFIG.problemsDir;
+    const rawProblemsDir = options.problemsDir ?? DEFAULT_DIRECTORY_CONFIG.problemsDir;
+    const dirCheck = SafeDirectorySegmentSchema.safeParse(rawProblemsDir);
+    if (!dirCheck.success) {
+      const msg = dirCheck.error.issues.map((i) => i.message).join('; ');
+      throw new ConfigValidationError(`Invalid problemsDir "${rawProblemsDir}": ${msg}`, dirCheck.error);
+    }
 
     const config: WorkspaceConfig = WorkspaceConfigSchema.parse({
       schemaVersion: CURRENT_SCHEMA_VERSION,
       workspaceName: options.workspaceName ?? (path.basename(this.workspaceRoot) || 'LeetX'),
-      defaultLanguage: options.defaultLanguage ?? 'java',
+      defaultLanguage: languageDescriptor.id,
       defaultProvider: 'local',
       problemIdPadWidth: DEFAULT_PROBLEM_ID_PAD_WIDTH,
       testTimeoutMs: DEFAULT_TEST_TIMEOUT_MS,
       directories: {
         ...DEFAULT_DIRECTORY_CONFIG,
-        problemsDir: problemsDirRel,
+        problemsDir: dirCheck.data,
       },
       createdAt: now,
       updatedAt: now,
@@ -153,11 +166,18 @@ export class WorkspaceManager {
 
     switch (key) {
       case 'workspaceName':
-      case 'defaultLanguage':
       case 'defaultProvider':
       case 'editor':
         candidate[key] = rawValue;
         break;
+      case 'defaultLanguage': {
+        const descriptor = resolveLanguageDescriptor(rawValue);
+        if (!descriptor) {
+          throw new UnsupportedLanguageError(rawValue);
+        }
+        candidate.defaultLanguage = descriptor.id;
+        break;
+      }
       case 'problemIdPadWidth':
       case 'testTimeoutMs': {
         const parsed = Number(rawValue);
@@ -175,9 +195,27 @@ export class WorkspaceManager {
         if (!subKey) {
           throw new ConfigValidationError(`Invalid directory key "${key}".`);
         }
+        const dirCheck = SafeDirectorySegmentSchema.safeParse(rawValue);
+        if (!dirCheck.success) {
+          const msg = dirCheck.error.issues.map((i) => i.message).join('; ');
+          throw new ConfigValidationError(`Invalid value for "${key}": ${msg}`, dirCheck.error);
+        }
+        if (
+          subKey === 'problemsDir' &&
+          dirCheck.data !== current.directories.problemsDir
+        ) {
+          const existingProblems = await this.storage.listProblems(
+            getProblemsRootDir(this.workspaceRoot, current),
+          );
+          if (existingProblems.length > 0) {
+            throw new ConflictError(
+              `Cannot change "directories.problemsDir" while ${existingProblems.length} problem(s) exist in "${current.directories.problemsDir}". Move or back up existing problems first.`,
+            );
+          }
+        }
         candidate.directories = {
           ...(current.directories as Record<string, unknown>),
-          [subKey]: rawValue,
+          [subKey]: dirCheck.data,
         };
         break;
       }

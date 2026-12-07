@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
 import { Command } from 'commander';
 import { LeetxError } from '../core/errors.js';
@@ -58,10 +60,20 @@ export async function runCli(argv: readonly string[] = process.argv): Promise<vo
   }
 }
 
-const isEntrypoint =
-  typeof process.argv[1] === 'string' &&
-  import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/'));
+function isCliEntrypoint(): boolean {
+  const invoked = process.argv[1];
+  if (!invoked) {
+    return false;
+  }
+  try {
+    const modulePath = realpathSync(fileURLToPath(import.meta.url));
+    const invokedPath = realpathSync(invoked);
+    return modulePath === invokedPath;
+  } catch {
+    return false;
+  }
+}
 
-if (isEntrypoint || process.argv[1]?.endsWith('leetx')) {
+if (isCliEntrypoint()) {
   await runCli();
 }

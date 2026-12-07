@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { z } from 'zod';
 import {
   CURRENT_SCHEMA_VERSION,
@@ -11,11 +12,27 @@ export const IsoTimestampSchema = z.string().datetime({ offset: true });
 
 export const DifficultySchema = z.enum(['easy', 'medium', 'hard']);
 
+export const SAFE_DIRECTORY_SEGMENT_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+
+export const SafeDirectorySegmentSchema = z
+  .string()
+  .trim()
+  .min(1, 'Directory name cannot be empty.')
+  .refine((val) => !path.isAbsolute(val), 'Directory must be relative, not absolute.')
+  .refine(
+    (val) => !val.includes('/') && !val.includes('\\') && !val.includes('..') && !val.includes('\0'),
+    'Directory must be a single safe segment without path separators or "..".',
+  )
+  .refine(
+    (val) => SAFE_DIRECTORY_SEGMENT_REGEX.test(val),
+    'Directory must start with an alphanumeric character and contain only letters, digits, "_" or "-".',
+  );
+
 export const DirectoryLayoutSchema = z.object({
-  problemsDir: z.string().min(1).default(DEFAULT_DIRECTORY_CONFIG.problemsDir),
-  approachesDir: z.string().min(1).default(DEFAULT_DIRECTORY_CONFIG.approachesDir),
-  submissionsDir: z.string().min(1).default(DEFAULT_DIRECTORY_CONFIG.submissionsDir),
-  testsDir: z.string().min(1).default(DEFAULT_DIRECTORY_CONFIG.testsDir),
+  problemsDir: SafeDirectorySegmentSchema.default(DEFAULT_DIRECTORY_CONFIG.problemsDir),
+  approachesDir: SafeDirectorySegmentSchema.default(DEFAULT_DIRECTORY_CONFIG.approachesDir),
+  submissionsDir: SafeDirectorySegmentSchema.default(DEFAULT_DIRECTORY_CONFIG.submissionsDir),
+  testsDir: SafeDirectorySegmentSchema.default(DEFAULT_DIRECTORY_CONFIG.testsDir),
 });
 
 export const WorkspaceConfigSchema = z.object({
@@ -179,6 +196,8 @@ export const SubmissionManifestEntrySchema = z.object({
   sourceFile: z.string().min(1),
   entryFile: z.string().min(1),
   promotedAt: IsoTimestampSchema,
+  stale: z.boolean().optional(),
+  staleReason: z.string().min(1).optional(),
 });
 
 export const SubmissionManifestSchema = z.object({
@@ -195,6 +214,10 @@ export type WorkspaceState = z.infer<typeof WorkspaceStateSchema>;
 export type ProblemMetadata = z.infer<typeof ProblemMetadataSchema>;
 export type ApproachMetadata = z.infer<typeof ApproachMetadataSchema>;
 export type TestSuiteFile = z.infer<typeof TestSuiteFileSchema>;
+export type MethodParameter = z.infer<typeof MethodParameterSchema>;
+export type ProblemSignature = z.infer<typeof ProblemSignatureSchema>;
+export type ComparisonMode = z.infer<typeof ComparisonModeSchema>;
+export type TestCaseInput = z.infer<typeof TestCaseSchema>;
 export type TestRunRecord = z.infer<typeof TestRunRecordSchema>;
 export type SubmissionManifestEntry = z.infer<typeof SubmissionManifestEntrySchema>;
 export type SubmissionManifest = z.infer<typeof SubmissionManifestSchema>;

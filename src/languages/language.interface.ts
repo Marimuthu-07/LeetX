@@ -1,3 +1,7 @@
+import type { MethodParameter, ProblemSignature } from '../config/schema.js';
+
+export type { MethodParameter, ProblemSignature };
+
 export type LanguageId =
   | 'java'
   | 'python3'
@@ -25,19 +29,6 @@ export interface ToolchainStatus {
   readonly formatterPath?: string | undefined;
   readonly missingTools: readonly string[];
   readonly notes?: string | undefined;
-}
-
-export interface MethodParameter {
-  readonly name: string;
-  readonly type: string;
-}
-
-export interface ProblemSignature {
-  readonly kind: 'function' | 'design';
-  readonly className?: string | undefined;
-  readonly methodName: string;
-  readonly params: readonly MethodParameter[];
-  readonly returnType: string;
 }
 
 export interface HarnessRequest {

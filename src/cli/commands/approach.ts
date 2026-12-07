@@ -167,6 +167,13 @@ export function registerApproachCommand(program: Command): void {
           if (removed.nextActiveApproach) {
             console.log(`  Active approach is now: ${removed.nextActiveApproach}`);
           }
+          if (removed.staleSubmissionLanguages.length > 0) {
+            console.log(
+              chalk.yellow(
+                `  Warning: Promoted submission manifest entries for [${removed.staleSubmissionLanguages.join(', ')}] were marked stale because their source approach was removed (files in submissions/ were preserved).`,
+              ),
+            );
+          }
           return;
         }
 

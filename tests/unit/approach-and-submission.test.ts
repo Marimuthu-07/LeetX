@@ -403,4 +403,124 @@ describe('ApproachManager & SubmissionManager', () => {
       'class Solution { /* original */ }\n',
     );
   });
+
+  it('maintains promotion consistency when displacing approaches and marking removed approaches stale', async () => {
+    const { root, storage, approaches, submissions, problems } = await makeTempWorkspace();
+
+    const bruteJava = await approaches.addApproach({
+      problemIdentifier: 1,
+      name: 'brute-force',
+      language: 'java',
+      activate: true,
+    });
+    const brutePy = await approaches.addApproach({
+      problemIdentifier: 1,
+      name: 'brute-force',
+      language: 'python3',
+    });
+    const hashJava = await approaches.addApproach({
+      problemIdentifier: 1,
+      name: 'hashmap',
+      language: 'java',
+    });
+
+    await writeFile(bruteJava.solutionFilePath, '// brute java', 'utf8');
+    await writeFile(brutePy.solutionFilePath, '# brute py', 'utf8');
+    await writeFile(hashJava.solutionFilePath, '// hash java', 'utf8');
+
+    // Promote brute-force in java and python3
+    await submissions.promoteApproach({
+      problemIdentifier: 1,
+      approachName: 'brute-force',
+      language: 'java',
+    });
+    await submissions.promoteApproach({
+      problemIdentifier: 1,
+      approachName: 'brute-force',
+      language: 'python3',
+    });
+
+    // Displace java only with hashmap -> brute-force remains candidate because it owns python3
+    const displaced = await submissions.promoteApproach({
+      problemIdentifier: 1,
+      approachName: 'hashmap',
+      language: 'java',
+      overwrite: true,
+    });
+    expect(displaced.displacedApproach).toBe('brute-force');
+
+    const details1 = await problems.getProblemDetails(1);
+    const bruteMeta1 = details1.approaches.find((a) => a.name === 'brute-force');
+    const hashMeta1 = details1.approaches.find((a) => a.name === 'hashmap');
+    expect(bruteMeta1?.isSubmissionCandidate).toBe(true);
+    expect(bruteMeta1?.languages.java?.status).toBe('stub');
+    expect(bruteMeta1?.languages.python3?.status).toBe('submitted');
+    expect(hashMeta1?.isSubmissionCandidate).toBe(true);
+    expect(hashMeta1?.languages.java?.status).toBe('submitted');
+
+    // Now promote hashmap in python3 too -> brute-force owns nothing and isSubmissionCandidate clears
+    await approaches.addApproach({ problemIdentifier: 1, name: 'hashmap', language: 'python3' });
+    await submissions.promoteApproach({
+      problemIdentifier: 1,
+      approachName: 'hashmap',
+      language: 'python3',
+      overwrite: true,
+    });
+
+    const details2 = await problems.getProblemDetails(1);
+    const bruteMeta2 = details2.approaches.find((a) => a.name === 'brute-force');
+    expect(bruteMeta2?.isSubmissionCandidate).toBe(false);
+    expect(bruteMeta2?.languages.python3?.status).toBe('stub');
+
+    // Removing promoted approach hashmap marks its manifest entries stale while keeping files
+    const removed = await approaches.removeApproach(1, 'hashmap');
+    expect(removed.staleSubmissionLanguages).toEqual(['java', 'python3']);
+
+    const details3 = await problems.getProblemDetails(1);
+    expect(details3.submissions.every((s) => s.stale === true)).toBe(true);
+    expect(
+      await pathExists(
+        path.join(root, 'problems', '0001-two-sum', 'submissions', 'java', 'Solution.java'),
+      ),
+    ).toBe(true);
+    expect(
+      (await storage.readSubmissionManifest(path.join(root, 'problems', '0001-two-sum', 'submissions')))
+        .entries.java?.staleReason,
+    ).toContain('hashmap');
+  });
+
+  it('keeps resolveSolutionFile pure wrt state.json and updates state only on activateContext', async () => {
+    const { storage, approaches } = await makeTempWorkspace();
+    await approaches.addApproach({
+      problemIdentifier: 1,
+      name: 'brute-force',
+      language: 'java',
+      activate: true,
+    });
+    await approaches.addApproach({
+      problemIdentifier: 1,
+      name: 'hashmap',
+      language: 'python3',
+    });
+
+    const before = await storage.readState();
+    expect(before.activeApproach).toBe('brute-force');
+
+    const resolved = await approaches.resolveSolutionFile({
+      problemIdentifier: 1,
+      approachName: 'hashmap',
+      language: 'python3',
+    });
+    expect(resolved.filePath).toContain(path.join('hashmap', 'python3', 'solution.py'));
+
+    // State must be unchanged after pure resolveSolutionFile
+    const afterResolve = await storage.readState();
+    expect(afterResolve.activeApproach).toBe('brute-force');
+
+    // Explicit activateContext updates state.json
+    await approaches.activateContext(1, 'hashmap', 'python3');
+    const afterActivate = await storage.readState();
+    expect(afterActivate.activeApproach).toBe('hashmap');
+    expect(afterActivate.activeLanguage).toBe('python3');
+  });
 });

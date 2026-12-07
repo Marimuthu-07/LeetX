@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -233,5 +233,56 @@ describe('leetx CLI integration (built dist/cli/index.js)', () => {
     expect(statusJson.totalProblems).toBe(2);
     expect(statusJson.byStatus.in_progress).toBe(1);
     expect(statusJson.byStatus.unstarted).toBe(1);
+
+    // Step 1 hardening: normalize defaultLanguage, reject unsafe directories & changing problemsDir with problems
+    const normLang = await runCli(['config', 'set', 'defaultLanguage', 'py'], ws);
+    expect(normLang.exitCode).toBe(0);
+    const getNormLang = await runCli(['config', 'get', 'defaultLanguage'], ws);
+    expect(getNormLang.stdout.trim()).toBe('python3');
+
+    const badDir = await runCli(['config', 'set', 'directories.problemsDir', '../bad'], ws);
+    expect(badDir.exitCode).toBe(1);
+    const moveDirWithProblems = await runCli(
+      ['config', 'set', 'directories.problemsDir', 'other-problems'],
+      ws,
+    );
+    expect(moveDirWithProblems.exitCode).toBe(1);
+
+    // edit --print-path must not change state.json active language/approach
+    const stateBeforePrint = JSON.parse(
+      await readFile(path.join(ws, '.leetx', 'state.json'), 'utf8'),
+    ) as { activeLanguage: string | null };
+    const printPathRes = await runCli(
+      ['edit', '1', '--approach', 'hashmap', '--lang', 'java', '--print-path'],
+      ws,
+    );
+    expect(printPathRes.exitCode).toBe(0);
+    const stateAfterPrint = JSON.parse(
+      await readFile(path.join(ws, '.leetx', 'state.json'), 'utf8'),
+    ) as { activeLanguage: string | null };
+    expect(stateAfterPrint.activeLanguage).toBe(stateBeforePrint.activeLanguage);
+
+    // Removing a promoted approach warns and marks manifest entry stale
+    const removePromoted = await runCli(
+      ['approach', '1', 'remove', '--name', 'hashmap', '--yes'],
+      ws,
+    );
+    expect(removePromoted.exitCode).toBe(0);
+    expect(removePromoted.stdout).toContain('marked stale');
+
+    const showStale = await runCli(['show', '1', '--json'], ws);
+    expect(showStale.exitCode).toBe(0);
+    const showStaleJson = JSON.parse(showStale.stdout) as {
+      submissions: Array<{ stale?: boolean }>;
+    };
+    expect(showStaleJson.submissions[0]?.stale).toBe(true);
+
+    // Symlinked CLI entrypoint works via realpath detection
+    const symlinkCli = path.join(ws, 'leetx-symlink');
+    await symlink(CLI_ENTRY, symlinkCli);
+    const symlinkRes = await execFileAsync(process.execPath, [symlinkCli, '--version'], {
+      cwd: ws,
+    });
+    expect(symlinkRes.stdout.trim()).toBe('0.1.0');
   });
 });

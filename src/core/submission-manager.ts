@@ -1,9 +1,14 @@
 import { readFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
-import { CURRENT_SCHEMA_VERSION, SUBMISSION_MANIFEST_FILE_NAME } from '../config/defaults.js';
+import {
+  APPROACH_FILE_NAME,
+  CURRENT_SCHEMA_VERSION,
+  SUBMISSION_MANIFEST_FILE_NAME,
+} from '../config/defaults.js';
 import {
   ApproachMetadataSchema,
   SubmissionManifestSchema,
+  type ApproachMetadata,
   type SubmissionManifestEntry,
 } from '../config/schema.js';
 import {
@@ -13,7 +18,11 @@ import {
   pathExists,
 } from '../storage/atomic-fs.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
-import { resolveProblemSubdirs, resolveSubmissionLanguageDir } from '../utils/paths.js';
+import {
+  resolveApproachDir,
+  resolveProblemSubdirs,
+  resolveSubmissionLanguageDir,
+} from '../utils/paths.js';
 import type { ApproachManager } from './approach-manager.js';
 import { ConflictError } from './errors.js';
 import type { ProblemManager } from './problem-manager.js';
@@ -32,6 +41,16 @@ export interface PromoteSubmissionResult {
   readonly sourceFilePath: string;
   readonly submissionFilePath: string;
   readonly overwritten: boolean;
+  readonly displacedApproach?: string | undefined;
+}
+
+function revertSubmittedLanguageStatus(
+  entry: ApproachMetadata['languages'][string],
+): 'stub' | 'wip' | 'passing' {
+  if (entry.lastRunSummary && entry.lastRunSummary.total > 0) {
+    return entry.lastRunSummary.passed === entry.lastRunSummary.total ? 'passing' : 'wip';
+  }
+  return entry.lastTestedAt ? 'wip' : 'stub';
 }
 
 export class SubmissionManager {
@@ -64,9 +83,8 @@ export class SubmissionManager {
       subdirs.submissionsDir,
       resolved.language.id,
     );
-    const entryFile =
-      resolved.approach.languages[resolved.language.id]?.entryFile ??
-      resolved.language.defaultEntryFile;
+    const langState = resolved.approach.languages[resolved.language.id];
+    const entryFile = langState?.entryFile ?? resolved.language.defaultEntryFile;
     const submissionFilePath = path.join(submissionLangDir, entryFile);
 
     const manifestPath = path.join(subdirs.submissionsDir, SUBMISSION_MANIFEST_FILE_NAME);
@@ -106,6 +124,16 @@ export class SubmissionManager {
       }
     };
 
+    const restoreManifest = async (): Promise<void> => {
+      if (manifestExisted) {
+        await this.storage
+          .writeSubmissionManifest(subdirs.submissionsDir, previousManifest)
+          .catch(() => {});
+      } else {
+        await unlink(manifestPath).catch(() => {});
+      }
+    };
+
     const now = new Date().toISOString();
     const relativeSource = path.relative(resolved.problemDir, resolved.filePath);
 
@@ -131,8 +159,18 @@ export class SubmissionManager {
       throw error;
     }
 
+    const updatedLanguages = {
+      ...previousApproach.languages,
+      [resolved.language.id]: {
+        ...(langState ?? { entryFile, leetcodeAccepted: false }),
+        entryFile,
+        status: 'submitted' as const,
+      },
+    };
+
     const updatedApproach = ApproachMetadataSchema.parse({
       ...previousApproach,
+      languages: updatedLanguages,
       isSubmissionCandidate: true,
       updatedAt: now,
     });
@@ -140,15 +178,53 @@ export class SubmissionManager {
     try {
       await this.storage.writeApproach(resolved.approachDir, updatedApproach);
     } catch (error) {
-      if (manifestExisted) {
-        await this.storage
-          .writeSubmissionManifest(subdirs.submissionsDir, previousManifest)
-          .catch(() => {});
-      } else {
-        await unlink(manifestPath).catch(() => {});
-      }
+      await restoreManifest();
       await restoreSubmissionFile();
       throw error;
+    }
+
+    // Clear submission candidate / submitted status on any displaced approach for this language.
+    const previousOwnerName = previousManifest.entries[resolved.language.id]?.approachName;
+    let displacedApproach: string | undefined;
+
+    if (previousOwnerName && previousOwnerName !== resolved.approach.name) {
+      const previousOwnerDir = resolveApproachDir(subdirs.approachesDir, previousOwnerName);
+      if (await pathExists(path.join(previousOwnerDir, APPROACH_FILE_NAME))) {
+        const previousOwner = await this.storage.readApproach(previousOwnerDir);
+        const stillOwnsAnotherLang = Object.values(updatedManifest.entries).some(
+          (entry) => entry.approachName === previousOwnerName && !entry.stale,
+        );
+        const prevLangEntry = previousOwner.languages[resolved.language.id];
+        const nextPrevLanguages = prevLangEntry
+          ? {
+              ...previousOwner.languages,
+              [resolved.language.id]: {
+                ...prevLangEntry,
+                status:
+                  prevLangEntry.status === 'submitted'
+                    ? revertSubmittedLanguageStatus(prevLangEntry)
+                    : prevLangEntry.status,
+              },
+            }
+          : previousOwner.languages;
+
+        const updatedPreviousOwner = ApproachMetadataSchema.parse({
+          ...previousOwner,
+          languages: nextPrevLanguages,
+          isSubmissionCandidate: stillOwnsAnotherLang,
+          updatedAt: now,
+        });
+
+        try {
+          await this.storage.writeApproach(previousOwnerDir, updatedPreviousOwner);
+          displacedApproach = previousOwnerName;
+        } catch (error) {
+          await this.storage.writeApproach(resolved.approachDir, previousApproach).catch(() => {});
+          await restoreManifest();
+          await restoreSubmissionFile();
+          throw error;
+        }
+      }
     }
 
     return {
@@ -158,6 +234,7 @@ export class SubmissionManager {
       sourceFilePath: resolved.filePath,
       submissionFilePath,
       overwritten: alreadyExists,
+      displacedApproach,
     };
   }
 

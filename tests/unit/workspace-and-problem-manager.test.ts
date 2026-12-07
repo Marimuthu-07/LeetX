@@ -2,12 +2,15 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { WorkspaceConfigSchema } from '../../src/config/schema.js';
 import {
   ConfigValidationError,
   ConflictError,
   InvalidIdentifierError,
   StorageCorruptionError,
+  UnsupportedLanguageError,
 } from '../../src/core/errors.js';
+import { SUPPORTED_LANGUAGES } from '../../src/languages/catalog.js';
 import { ProblemManager } from '../../src/core/problem-manager.js';
 import { WorkspaceManager } from '../../src/core/workspace-manager.js';
 import { pathExists } from '../../src/storage/atomic-fs.js';
@@ -60,6 +63,60 @@ describe('WorkspaceManager & ProblemManager', () => {
     );
     await expect(workspace.setConfigValue('unknownKey', 'val')).rejects.toThrow(
       ConfigValidationError,
+    );
+    await expect(workspace.setConfigValue('directories.problemsDir', '../escape')).rejects.toThrow(
+      ConfigValidationError,
+    );
+    await expect(workspace.setConfigValue('directories.approachesDir', '/tmp/abs')).rejects.toThrow(
+      ConfigValidationError,
+    );
+    await expect(workspace.setConfigValue('directories.testsDir', 'nested/dir')).rejects.toThrow(
+      ConfigValidationError,
+    );
+  });
+
+  it('validates and normalizes defaultLanguage and refuses problemsDir change when problems exist', async () => {
+    const root = await makeTempWorkspace();
+    const storage = new JsonStorageBackend(root);
+    const workspace = new WorkspaceManager(root, storage);
+    const problems = new ProblemManager(root, storage);
+
+    await expect(workspace.initWorkspace({ problemsDir: '../escape' })).rejects.toThrow(
+      ConfigValidationError,
+    );
+    await expect(workspace.initWorkspace({ defaultLanguage: 'brainfuck' })).rejects.toThrow(
+      UnsupportedLanguageError,
+    );
+
+    const init = await workspace.initWorkspace({ defaultLanguage: 'py' });
+    expect(init.config.defaultLanguage).toBe('python3');
+    expect((await storage.readState()).activeLanguage).toBe('python3');
+
+    const updatedLang = await workspace.setConfigValue('defaultLanguage', 'c++');
+    expect(updatedLang.defaultLanguage).toBe('cpp');
+
+    let unsupportedMsg = '';
+    try {
+      await workspace.setConfigValue('defaultLanguage', 'nonexistent');
+    } catch (err) {
+      unsupportedMsg = err instanceof Error ? err.message : '';
+    }
+    for (const lang of SUPPORTED_LANGUAGES) {
+      expect(unsupportedMsg).toContain(lang.id);
+    }
+
+    // Schema also enforces safe relative directory segments
+    expect(() =>
+      WorkspaceConfigSchema.parse({
+        ...updatedLang,
+        directories: { ...updatedLang.directories, problemsDir: '../bad' },
+      }),
+    ).toThrow();
+
+    // Refuse changing problemsDir while problems exist
+    await problems.pickProblem({ id: 1, title: 'Two Sum' });
+    await expect(workspace.setConfigValue('directories.problemsDir', 'other-dir')).rejects.toThrow(
+      ConflictError,
     );
   });
 

@@ -1,10 +1,16 @@
 import { lstat, unlink } from 'node:fs/promises';
 import path from 'node:path';
-import { APPROACH_FILE_NAME, CURRENT_SCHEMA_VERSION } from '../config/defaults.js';
+import {
+  APPROACH_FILE_NAME,
+  CURRENT_SCHEMA_VERSION,
+  SUBMISSION_MANIFEST_FILE_NAME,
+} from '../config/defaults.js';
 import {
   ApproachMetadataSchema,
+  SubmissionManifestSchema,
   type ApproachMetadata,
   type ProblemMetadata,
+  type SubmissionManifestEntry,
 } from '../config/schema.js';
 import {
   renderStarterTemplate,
@@ -51,6 +57,7 @@ export interface AddApproachResult {
 export interface RemoveApproachResult {
   readonly removedName: string;
   readonly nextActiveApproach: string | null;
+  readonly staleSubmissionLanguages: readonly string[];
 }
 
 export interface ResolveSolutionInput {
@@ -352,8 +359,32 @@ export class ApproachManager {
     const shouldUpdateState =
       state.activeProblemId === problem.id && state.activeApproach === validatedName;
 
+    const previousManifest = await this.storage.readSubmissionManifest(subdirs.submissionsDir);
+    const staleSubmissionLanguages: string[] = [];
+    const updatedEntries: Record<string, SubmissionManifestEntry> = {};
+
+    for (const [langId, entry] of Object.entries(previousManifest.entries)) {
+      if (entry.approachName === validatedName && !entry.stale) {
+        staleSubmissionLanguages.push(langId);
+        updatedEntries[langId] = {
+          ...entry,
+          stale: true,
+          staleReason: `Source approach "${validatedName}" was removed.`,
+        };
+      } else {
+        updatedEntries[langId] = entry;
+      }
+    }
+
+    const shouldUpdateManifest = staleSubmissionLanguages.length > 0;
+    const updatedManifest = SubmissionManifestSchema.parse({
+      ...previousManifest,
+      entries: updatedEntries,
+      updatedAt: now,
+    });
+
     // Update metadata before recursive deletion so any deletion failure rolls back cleanly
-    // without leaving dangling activeApproach references.
+    // without leaving dangling activeApproach references or unflagged stale manifests.
     await this.storage.writeProblem(problemDir, updatedProblem);
 
     if (shouldUpdateState) {
@@ -369,9 +400,26 @@ export class ApproachManager {
       }
     }
 
+    if (shouldUpdateManifest) {
+      try {
+        await this.storage.writeSubmissionManifest(subdirs.submissionsDir, updatedManifest);
+      } catch (error) {
+        if (shouldUpdateState) {
+          await this.storage.writeState(state).catch(() => {});
+        }
+        await this.storage.writeProblem(problemDir, problem).catch(() => {});
+        throw error;
+      }
+    }
+
     try {
       await this.storage.removeApproachDir(subdirs.approachesDir, validatedName);
     } catch (error) {
+      if (shouldUpdateManifest) {
+        await this.storage
+          .writeSubmissionManifest(subdirs.submissionsDir, previousManifest)
+          .catch(() => {});
+      }
       if (shouldUpdateState) {
         await this.storage.writeState(state).catch(() => {});
       }
@@ -382,9 +430,30 @@ export class ApproachManager {
     return {
       removedName: validatedName,
       nextActiveApproach: nextActive,
+      staleSubmissionLanguages,
     };
   }
 
+  /**
+   * Explicitly updates workspace active problem, approach, and language in state.json.
+   */
+  async activateContext(problemId: number, approachName: string, languageId: string): Promise<void> {
+    const state = await this.storage.readState();
+    await this.storage.writeState({
+      ...state,
+      activeProblemId: problemId,
+      activeApproach: approachName,
+      activeLanguage: languageId,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * Purely resolves the isolated solution file path for a problem/approach/language.
+   * Does not mutate state.json so read-only queries (e.g. `edit --print-path`) and `promote`
+   * do not silently alter the active workspace context; callers intending to switch context
+   * must call `activateContext()` explicitly.
+   */
   async resolveSolutionFile(input: ResolveSolutionInput): Promise<ResolvedSolutionFile> {
     const config = await this.storage.readConfig();
     const state = await this.storage.readState();
@@ -474,14 +543,6 @@ export class ApproachManager {
         }
       }
     }
-
-    await this.storage.writeState({
-      ...state,
-      activeProblemId: problem.id,
-      activeApproach: approachName,
-      activeLanguage: descriptor.id,
-      updatedAt: now,
-    });
 
     return {
       problemDir,

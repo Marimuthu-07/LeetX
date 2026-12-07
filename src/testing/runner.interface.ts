@@ -1,14 +1,7 @@
+import type { ComparisonMode, TestCaseInput } from '../config/schema.js';
 import type { LanguageId } from '../languages/language.interface.js';
 
-export type ComparisonMode = 'exact' | 'unordered_array' | 'float_tolerance' | 'custom_json';
-
-export interface TestCaseInput {
-  readonly id: string;
-  readonly name?: string | undefined;
-  readonly args: readonly unknown[];
-  readonly expected: unknown;
-  readonly comparisonMode?: ComparisonMode | undefined;
-}
+export type { ComparisonMode, TestCaseInput };
 
 export interface TestCaseResult {
   readonly caseId: string;
