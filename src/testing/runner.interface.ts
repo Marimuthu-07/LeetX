@@ -26,6 +26,7 @@ export interface TestSuiteResult {
   readonly passedCount: number;
   readonly totalCount: number;
   readonly results: readonly TestCaseResult[];
+  readonly preservedTempDir?: string | undefined;
   readonly ranAt: string;
 }
 

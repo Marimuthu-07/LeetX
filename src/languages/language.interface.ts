@@ -72,6 +72,9 @@ export interface ExecuteResult {
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly timedOut: boolean;
+  readonly stdoutTruncated: boolean;
+  readonly stderrTruncated: boolean;
+  readonly outputLimitExceeded: boolean;
   readonly stdout: string;
   readonly stderr: string;
   readonly durationMs: number;

@@ -16,6 +16,7 @@ export * from './storage/json-storage.js';
 export * from './storage/storage.interface.js';
 export * from './templates/notes.template.js';
 export * from './templates/readme.template.js';
+export * from './testing/engine.js';
 export * from './testing/runner.interface.js';
 export * from './utils/editor.js';
 export * from './utils/paths.js';
