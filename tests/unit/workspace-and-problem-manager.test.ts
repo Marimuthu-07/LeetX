@@ -174,11 +174,14 @@ describe('WorkspaceManager & ProblemManager', () => {
     const workspace = new WorkspaceManager(root, storage);
 
     await workspace.initWorkspace();
+    const statePath = path.join(root, '.leetx', 'state.json');
     const initialState = await storage.readState();
     expect(initialState.lastDoctorRunAt ?? null).toBeNull();
 
+    const stateBeforeNoRecord = await readFile(statePath, 'utf8');
     const noRecordReport = await workspace.runDoctor({ recordState: false });
     expect(noRecordReport.hasErrors).toBe(false);
+    expect(await readFile(statePath, 'utf8')).toBe(stateBeforeNoRecord);
     expect((await storage.readState()).lastDoctorRunAt ?? null).toBeNull();
 
     const report = await workspace.runDoctor();

@@ -9,6 +9,10 @@ import {
   resetUnsandboxedWarningForTests,
   UNSANDBOXED_EXECUTION_WARNING,
 } from '../../src/testing/engine.js';
+import {
+  stripHarnessProtocolLines,
+  validateTestTimeoutMs,
+} from '../../src/testing/test-runner.js';
 import { runProcess, type SignalTarget } from '../../src/utils/process.js';
 
 const tempPaths: string[] = [];
@@ -339,5 +343,26 @@ describe('ExecutionEngine (node guinea-pig)', () => {
     expect(offSpy).toHaveBeenCalledWith('SIGTERM', expect.any(Function));
     expect(emitter.listenerCount('SIGINT')).toBe(0);
     expect(emitter.listenerCount('SIGTERM')).toBe(0);
+  });
+
+  it('validates timeout bounds and strips only matching-nonce harness protocol lines', () => {
+    expect(validateTestTimeoutMs(100)).toBe(100);
+    expect(() => validateTestTimeoutMs(50)).toThrow(/100/);
+    expect(() => validateTestTimeoutMs(120001)).toThrow(/120000/);
+    expect(() => validateTestTimeoutMs(Number.NaN)).toThrow();
+
+    const runNonce = 'aa11bb22cc33dd44';
+    const otherNonce = 'ff99ee88dd77cc66';
+    const rawStdout = [
+      `@@LEETX_${runNonce}_START@@{"caseId":"ex-1"}`,
+      'normal user stdout',
+      `@@LEETX_${otherNonce}_RESULT@@{"fromUser":true}`,
+      `@@LEETX_${runNonce}_RESULT@@{"ok":true}`,
+      '',
+    ].join('\n');
+
+    expect(stripHarnessProtocolLines(rawStdout, runNonce)).toBe(
+      `normal user stdout\n@@LEETX_${otherNonce}_RESULT@@{"fromUser":true}\n`,
+    );
   });
 });
