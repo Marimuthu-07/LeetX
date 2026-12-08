@@ -1,7 +1,11 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  createToolchainGate,
+  withIsolatedTmpDir,
+} from '../helpers/runner-test-helpers.js';
 import { ApproachManager } from '../../src/core/approach-manager.js';
 import { LeetxError } from '../../src/core/errors.js';
 import { ProblemManager } from '../../src/core/problem-manager.js';
@@ -27,16 +31,16 @@ import { JsonStorageBackend } from '../../src/storage/json-storage.js';
 import { resetUnsandboxedWarningForTests } from '../../src/testing/engine.js';
 import { LeetxTestRunner } from '../../src/testing/test-runner.js';
 
-const pythonRuntime = await detectPythonRuntime();
-const hasPythonToolchain = pythonRuntime.available;
-
-if (!hasPythonToolchain) {
-  console.info(
-    `[leetx] Skipping real python3 end-to-end tests: ${pythonRuntime.notes ?? 'Python >= 3.8 not found on PATH.'}`,
-  );
-}
-
-const itWithPython = hasPythonToolchain ? it : it.skip;
+const { itWithToolchain: itWithPython } = await createToolchainGate(
+  'real python3 end-to-end tests',
+  async () => {
+    const py = await detectPythonRuntime();
+    return {
+      available: py.available,
+      skipReason: py.notes ?? 'Python >= 3.8 not found on PATH.',
+    };
+  },
+);
 const tempDirs: string[] = [];
 
 async function setupWorkspace(): Promise<{
@@ -284,17 +288,7 @@ describe('PythonLanguageAdapter validation, harness generation & error classific
   });
 
   it('never leaks leetx-run-* temp dirs across Python error paths', async () => {
-    const isolatedTmp = await mkdtemp(path.join(os.tmpdir(), 'leetx-py-leak-iso-'));
-    tempDirs.push(isolatedTmp);
-    const prevTmpdir = process.env.TMPDIR;
-    process.env.TMPDIR = isolatedTmp;
-
-    const assertNoLeakDirs = async () => {
-      const entries = await readdir(os.tmpdir());
-      expect(entries.filter((name) => name.startsWith('leetx-run-'))).toEqual([]);
-    };
-
-    try {
+    await withIsolatedTmpDir(tempDirs, 'leetx-py-leak-iso-', async ({ assertNoLeetxRunDirs: assertNoLeakDirs }) => {
       const { root, storage, problems, approaches, tests, runner } = await setupWorkspace();
       const solutionPath = path.join(
         root,
@@ -472,13 +466,7 @@ describe('PythonLanguageAdapter validation, harness generation & error classific
         }),
       ).rejects.toMatchObject({ code: 'INTERNAL_HARNESS_ERROR' });
       await assertNoLeakDirs();
-    } finally {
-      if (prevTmpdir === undefined) {
-        delete process.env.TMPDIR;
-      } else {
-        process.env.TMPDIR = prevTmpdir;
-      }
-    }
+    });
   });
 });
 
@@ -628,7 +616,7 @@ describe('Python 3 runner end-to-end (real python3)', () => {
     expect(runtimeRes.results[0]?.errorKind).toBe('runtime');
     expect(runtimeRes.results[0]?.errorMessage).toContain('ValueError: bad input');
 
-    // 4. sys.exit(42)
+    // 4. sys.exit(42) (must not leak harness START/RESULT lines into stdout)
     await writeFile(
       solutionPath,
       'import sys\nclass Solution:\n    def avg(self, x):\n        sys.exit(42)\n',
@@ -642,6 +630,7 @@ describe('Python 3 runner end-to-end (real python3)', () => {
     });
     expect(exitRes.results[0]?.errorKind).toBe('runtime');
     expect(exitRes.results[0]?.errorMessage).toContain('exitCode=42');
+    expect(exitRes.results[0]?.stdout).not.toContain('@@LEETX_');
 
     // 5. Missing method with implement hint
     await writeFile(
@@ -661,7 +650,7 @@ describe('Python 3 runner end-to-end (real python3)', () => {
       'Hint: Implement Solution.avg(double x) -> double in solution.py',
     );
 
-    // 6. Infinite-loop timeout (and keepTempOnFailure)
+    // 6. Infinite-loop timeout (and keepTempOnFailure, no protocol lines in stdout)
     await writeFile(
       solutionPath,
       'class Solution:\n    def avg(self, x):\n        while True:\n            pass\n',
@@ -676,6 +665,7 @@ describe('Python 3 runner end-to-end (real python3)', () => {
       onWarning: () => {},
     });
     expect(timeoutRes.results[0]?.errorKind).toBe('timeout');
+    expect(timeoutRes.results[0]?.stdout).not.toContain('@@LEETX_');
     expect(timeoutRes.preservedTempDir).toBeDefined();
     tempDirs.push(timeoutRes.preservedTempDir!);
     expect(await pathExists(timeoutRes.preservedTempDir!)).toBe(true);

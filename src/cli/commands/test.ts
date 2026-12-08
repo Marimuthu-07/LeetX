@@ -3,6 +3,11 @@ import type { Command } from 'commander';
 import type { ComparisonMode } from '../../config/schema.js';
 import { ConfigValidationError } from '../../core/errors.js';
 import type { TestSuiteKind } from '../../core/test-case-manager.js';
+import {
+  MAX_TEST_TIMEOUT_MS,
+  MIN_TEST_TIMEOUT_MS,
+  validateTestTimeoutMs,
+} from '../../testing/test-runner.js';
 import { createCliContext } from '../context.js';
 import { confirmExplicitly } from '../prompts/confirm.js';
 
@@ -31,8 +36,22 @@ export interface TestRunCommandOptions {
   allApproaches?: boolean;
   allLangs?: boolean;
   suite?: string;
+  timeout?: string;
   keepTemp?: boolean;
   json?: boolean;
+}
+
+function parseTimeoutOption(raw?: string): number | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new ConfigValidationError(
+      `Invalid --timeout "${raw}". Expected an integer between ${MIN_TEST_TIMEOUT_MS} and ${MAX_TEST_TIMEOUT_MS} ms.`,
+    );
+  }
+  return validateTestTimeoutMs(Number(trimmed));
 }
 
 function parseSuiteKind(raw?: string): TestSuiteKind | undefined {
@@ -196,6 +215,7 @@ export function registerTestCommand(program: Command): void {
     .option('--all-approaches', 'Run tests across all approaches for this problem')
     .option('--all-langs', 'Run tests across all verified languages for the target approach(es)')
     .option('-s, --suite <suite>', 'Test suite to run (examples, custom, or all)', 'all')
+    .option('-t, --timeout <ms>', 'Override per-case test timeout in milliseconds (100..120000)')
     .option('--keep-temp', 'Preserve temporary execution directory when tests or compile fail')
     .option('--json', 'Output raw JSON results')
     .action(async (id: string | undefined, options: TestRunCommandOptions, cmd: Command) => {
@@ -216,6 +236,8 @@ export function registerTestCommand(program: Command): void {
         );
       }
 
+      const timeoutMs = parseTimeoutOption(options.timeout);
+
       if (options.allApproaches || options.allLangs) {
         const matrix = await ctx.testRunner.runMatrix({
           problemIdentifier: id,
@@ -224,6 +246,7 @@ export function registerTestCommand(program: Command): void {
           allApproaches: Boolean(options.allApproaches),
           allLangs: Boolean(options.allLangs),
           suiteKind: suiteOpt,
+          timeoutMs,
           keepTempOnFailure: Boolean(options.keepTemp),
           onWarning: (msg) => {
             console.error(chalk.yellow(msg));
@@ -280,6 +303,7 @@ export function registerTestCommand(program: Command): void {
         approachName: options.approach,
         language: options.lang,
         suiteKind: suiteOpt,
+        timeoutMs,
         keepTempOnFailure: Boolean(options.keepTemp),
         onWarning: (msg) => {
           console.error(chalk.yellow(msg));

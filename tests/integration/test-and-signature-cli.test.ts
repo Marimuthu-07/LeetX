@@ -261,5 +261,15 @@ describe('leetx test and signature CLI integration (non-TTY)', () => {
     const matrixRes = await runCli(['test', 'run', '1', '--all-approaches'], ws);
     expect(matrixRes.exitCode).toBe(0);
     expect(matrixRes.stdout).toContain('skipped: no runner');
+
+    // --timeout validation (100..120000 integers only)
+    for (const badTimeout of ['99', '120001', '12.5', 'abc']) {
+      const badTimeoutRes = await runCli(
+        ['test', 'run', '1', '--timeout', badTimeout],
+        ws,
+      );
+      expect(badTimeoutRes.exitCode).toBe(1);
+      expect(badTimeoutRes.stderr).toContain('CONFIG_VALIDATION_ERROR');
+    }
   });
 });

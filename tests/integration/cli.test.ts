@@ -60,9 +60,20 @@ describe('leetx CLI integration (built dist/cli/index.js)', () => {
     expect(getRes.exitCode).toBe(0);
     expect(getRes.stdout.trim()).toBe('cpp');
 
-    // Doctor
+    // Doctor --no-record leaves lastDoctorRunAt unchanged, while default doctor updates it
+    const statePath = path.join(ws, '.leetx', 'state.json');
+    const stateBeforeNoRecord = await readFile(statePath, 'utf8');
+    const doctorNoRecord = await runCli(['doctor', '--no-record', '--json'], ws);
+    expect(doctorNoRecord.exitCode).toBe(0);
+    expect(await readFile(statePath, 'utf8')).toBe(stateBeforeNoRecord);
+
+    // Doctor (default records lastDoctorRunAt)
     const doctorRes = await runCli(['doctor', '--json'], ws);
     expect(doctorRes.exitCode).toBe(0);
+    expect(
+      (JSON.parse(await readFile(statePath, 'utf8')) as { lastDoctorRunAt?: string })
+        .lastDoctorRunAt,
+    ).toBeDefined();
     const doctorJson = JSON.parse(doctorRes.stdout) as {
       hasErrors: boolean;
       checks: unknown[];
@@ -307,5 +318,5 @@ describe('leetx CLI integration (built dist/cli/index.js)', () => {
       cwd: ws,
     });
     expect(symlinkRes.stdout.trim()).toBe('0.1.0');
-  });
+  }, 30000);
 });

@@ -5,8 +5,6 @@ import { LeetxError } from '../../core/errors.js';
 import {
   resolveExecutable,
   runProcess,
-  type ProcessRunOptions,
-  type ProcessRunResult,
 } from '../../utils/process.js';
 import { renderPythonStarterCode } from '../catalog.js';
 import type {
@@ -33,7 +31,12 @@ import {
   type PythonSupportedType,
   type ValidatedPythonSignature,
 } from './python-harness.js';
-import { validateSignatureLongPrecision } from './shared.js';
+import {
+  classifyHarnessStderrOrigin,
+  firstProbeLine,
+  validateSignatureLongPrecision,
+  type ProcessProbeDeps,
+} from './shared.js';
 
 export {
   formatSupportedPythonTypes,
@@ -51,15 +54,7 @@ export {
   type ValidatedPythonSignature,
 };
 
-export interface PythonProbeDeps {
-  readonly resolveExecutable: (command: string) => Promise<string | null>;
-  readonly runProcess: (
-    command: string,
-    args: readonly string[],
-    options?: ProcessRunOptions,
-  ) => Promise<ProcessRunResult>;
-  readonly timeoutMs?: number | undefined;
-}
+export type PythonProbeDeps = ProcessProbeDeps;
 
 const DEFAULT_PYTHON_PROBE_DEPS: PythonProbeDeps = {
   resolveExecutable,
@@ -68,14 +63,6 @@ const DEFAULT_PYTHON_PROBE_DEPS: PythonProbeDeps = {
 };
 
 export const PYTHON_ISOLATION_FLAGS = ['-I', '-B'] as const;
-
-function firstLine(res: ProcessRunResult): string | undefined {
-  const combined = [res.stdout, res.stderr].filter((s) => s.trim().length > 0).join('\n');
-  return combined
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
-}
 
 export function parsePythonVersion(
   versionText: string | undefined,
@@ -114,7 +101,7 @@ export async function detectPythonRuntime(
       timedOut = true;
     }
 
-    const version = firstLine(res);
+    const version = firstProbeLine(res);
     const parsed = parsePythonVersion(version);
     const ok =
       res.found &&
@@ -259,13 +246,13 @@ export function classifyPythonErrorOrigin(
   stderr: string,
   userEntryFileName = 'solution.py',
 ): 'runtime' | 'internal' {
-  const mentionsGenerated =
-    stderr.includes(PYTHON_HARNESS_FILE_NAME) || stderr.includes(PYTHON_TYPES_FILE_NAME);
-  const mentionsUser = stderr.includes(userEntryFileName);
-  if (mentionsGenerated && !mentionsUser) {
-    return 'internal';
-  }
-  return 'runtime';
+  return classifyHarnessStderrOrigin(
+    stderr,
+    [PYTHON_HARNESS_FILE_NAME, PYTHON_TYPES_FILE_NAME],
+    userEntryFileName,
+  ) === 'internal'
+    ? 'internal'
+    : 'runtime';
 }
 
 export class PythonLanguageAdapter implements LanguageAdapter {

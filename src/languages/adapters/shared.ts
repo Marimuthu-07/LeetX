@@ -1,5 +1,37 @@
 import type { ProblemSignature } from '../../config/schema.js';
 import { LeetxError } from '../../core/errors.js';
+import type { ProcessRunOptions, ProcessRunResult } from '../../utils/process.js';
+
+export interface ProcessProbeDeps {
+  readonly resolveExecutable: (command: string) => Promise<string | null>;
+  readonly runProcess: (
+    command: string,
+    args: readonly string[],
+    options?: ProcessRunOptions,
+  ) => Promise<ProcessRunResult>;
+  readonly timeoutMs?: number | undefined;
+}
+
+export function firstProbeLine(res: ProcessRunResult): string | undefined {
+  const combined = [res.stdout, res.stderr].filter((s) => s.trim().length > 0).join('\n');
+  return combined
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+}
+
+export function classifyHarnessStderrOrigin(
+  stderr: string,
+  generatedFileNames: readonly string[],
+  userEntryFileName: string,
+): 'internal' | 'user' {
+  const mentionsGenerated = generatedFileNames.some((file) => stderr.includes(file));
+  const mentionsUser = stderr.includes(userEntryFileName);
+  if (mentionsGenerated && !mentionsUser) {
+    return 'internal';
+  }
+  return 'user';
+}
 
 export const SUPPORTED_PARAM_TYPES = [
   'int',

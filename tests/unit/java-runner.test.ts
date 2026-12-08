@@ -1,7 +1,11 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  createToolchainGate,
+  withIsolatedTmpDir,
+} from '../helpers/runner-test-helpers.js';
 import { ApproachManager } from '../../src/core/approach-manager.js';
 import { LeetxError } from '../../src/core/errors.js';
 import { ProblemManager } from '../../src/core/problem-manager.js';
@@ -22,20 +26,21 @@ import { createDefaultLanguageRegistry } from '../../src/languages/registry.js';
 import { pathExists } from '../../src/storage/atomic-fs.js';
 import { JsonStorageBackend } from '../../src/storage/json-storage.js';
 import { resetUnsandboxedWarningForTests } from '../../src/testing/engine.js';
-import { LeetxTestRunner } from '../../src/testing/test-runner.js';
+import { LeetxTestRunner, stripHarnessProtocolLines } from '../../src/testing/test-runner.js';
 import { resolveExecutable } from '../../src/utils/process.js';
 
-const hasJavaToolchain = Boolean(
-  (await resolveExecutable('java')) && (await resolveExecutable('javac')),
+const { itWithToolchain: itWithJavac } = await createToolchainGate(
+  'real javac/java end-to-end tests',
+  async () => {
+    const available = Boolean(
+      (await resolveExecutable('java')) && (await resolveExecutable('javac')),
+    );
+    return {
+      available,
+      skipReason: 'java and javac are not both on PATH.',
+    };
+  },
 );
-
-if (!hasJavaToolchain) {
-  console.info(
-    '[leetx] Skipping real javac/java end-to-end tests: java and javac are not both on PATH.',
-  );
-}
-
-const itWithJavac = hasJavaToolchain ? it : it.skip;
 const tempDirs: string[] = [];
 
 async function setupWorkspace(): Promise<{
@@ -344,17 +349,17 @@ describe('JavaLanguageAdapter validation & error classification', () => {
   });
 
   it('never leaks leetx-run-* temp dirs across validation, compile, or internal harness errors', async () => {
-    const isolatedTmp = await mkdtemp(path.join(os.tmpdir(), 'leetx-leak-iso-'));
-    tempDirs.push(isolatedTmp);
-    const prevTmpdir = process.env.TMPDIR;
-    process.env.TMPDIR = isolatedTmp;
+    expect(
+      stripHarnessProtocolLines(
+        '@@LEETX_deadbeef_START@@{"caseId":"ex-1"}\nuser line\n@@LEETX_deadbeef_RESULT@@{"ok":true}\n',
+        'deadbeef',
+      ),
+    ).toBe('user line\n');
+    expect(
+      stripHarnessProtocolLines('@@LEETX_deadbeef_START@@{"caseId":"ex-1"}\n', 'deadbeef'),
+    ).toBe('');
 
-    const assertNoLeakDirs = async () => {
-      const entries = await readdir(os.tmpdir());
-      expect(entries.filter((name) => name.startsWith('leetx-run-'))).toEqual([]);
-    };
-
-    try {
+    await withIsolatedTmpDir(tempDirs, 'leetx-leak-iso-', async ({ assertNoLeetxRunDirs: assertNoLeakDirs }) => {
       const { root, storage, problems, approaches, tests, runner } = await setupWorkspace();
       const solutionPath = path.join(
         root,
@@ -526,13 +531,7 @@ describe('JavaLanguageAdapter validation & error classification', () => {
         }),
       ).rejects.toMatchObject({ code: 'INTERNAL_HARNESS_ERROR' });
       await assertNoLeakDirs();
-    } finally {
-      if (prevTmpdir === undefined) {
-        delete process.env.TMPDIR;
-      } else {
-        process.env.TMPDIR = prevTmpdir;
-      }
-    }
+    });
   });
 });
 
@@ -729,7 +728,7 @@ describe('Java runner end-to-end (real javac + java)', () => {
     expect(runtimeRes.results[0]?.errorKind).toBe('runtime');
     expect(runtimeRes.results[0]?.errorMessage).toContain('IllegalStateException: kaboom');
 
-    // 5. System.exit inside user code
+    // 5. System.exit inside user code (strips harness START/RESULT protocol lines from stdout)
     await writeFile(
       solutionPath,
       'class Solution { public double avg(double x) { System.exit(42); return x; } }\n',
@@ -743,6 +742,7 @@ describe('Java runner end-to-end (real javac + java)', () => {
     });
     expect(sysExitRes.results[0]?.errorKind).toBe('runtime');
     expect(sysExitRes.results[0]?.errorMessage).toContain('exitCode=42');
+    expect(sysExitRes.results[0]?.stdout).not.toContain('@@LEETX_');
 
     // 6. Reflection method not found
     await writeFile(
@@ -760,7 +760,7 @@ describe('Java runner end-to-end (real javac + java)', () => {
     expect(missingMethodRes.results[0]?.errorMessage).toContain('Solution.avg(double) not found');
     expect(missingMethodRes.results[0]?.errorMessage).toContain('Hint: Implement Solution.avg(double x) -> double');
 
-    // 7. Infinite loop timeout (with keepTempOnFailure preserving dir cleanly)
+    // 7. Infinite loop timeout (with keepTempOnFailure preserving dir cleanly, no protocol leakage)
     await writeFile(
       solutionPath,
       'class Solution { public double avg(double x) { while (true) {} } }\n',
@@ -775,6 +775,7 @@ describe('Java runner end-to-end (real javac + java)', () => {
       onWarning: () => {},
     });
     expect(timeoutRes.results[0]?.errorKind).toBe('timeout');
+    expect(timeoutRes.results[0]?.stdout).not.toContain('@@LEETX_');
     expect(timeoutRes.preservedTempDir).toBeDefined();
     tempDirs.push(timeoutRes.preservedTempDir!);
     expect(await pathExists(timeoutRes.preservedTempDir!)).toBe(true);

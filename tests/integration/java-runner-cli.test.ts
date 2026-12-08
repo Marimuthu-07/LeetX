@@ -4,22 +4,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createToolchainGate } from '../helpers/runner-test-helpers.js';
 import { resolveExecutable } from '../../src/utils/process.js';
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
 
-const hasJavaToolchain = Boolean(
-  (await resolveExecutable('java')) && (await resolveExecutable('javac')),
+const { itWithToolchain: itWithJavac } = await createToolchainGate(
+  'real javac/java CLI integration test',
+  async () => ({
+    available: Boolean((await resolveExecutable('java')) && (await resolveExecutable('javac'))),
+    skipReason: 'java and javac are not both on PATH.',
+  }),
 );
-
-if (!hasJavaToolchain) {
-  console.info(
-    '[leetx] Skipping real javac/java CLI integration test: java and javac are not both on PATH.',
-  );
-}
-
-const itWithJavac = hasJavaToolchain ? it : it.skip;
 const tempDirs: string[] = [];
 
 async function runCli(

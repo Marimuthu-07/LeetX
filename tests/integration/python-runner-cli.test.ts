@@ -4,21 +4,22 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createToolchainGate } from '../helpers/runner-test-helpers.js';
 import { detectPythonRuntime } from '../../src/languages/adapters/python.js';
 
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
 
-const pyRuntime = await detectPythonRuntime();
-const hasPythonToolchain = pyRuntime.available;
-
-if (!hasPythonToolchain) {
-  console.info(
-    `[leetx] Skipping real python3 CLI integration test: ${pyRuntime.notes ?? 'Python >= 3.8 not found on PATH.'}`,
-  );
-}
-
-const itWithPython = hasPythonToolchain ? it : it.skip;
+const { itWithToolchain: itWithPython } = await createToolchainGate(
+  'real python3 CLI integration test',
+  async () => {
+    const py = await detectPythonRuntime();
+    return {
+      available: py.available,
+      skipReason: py.notes ?? 'Python >= 3.8 not found on PATH.',
+    };
+  },
+);
 const tempDirs: string[] = [];
 
 async function runCli(
@@ -115,7 +116,7 @@ describe('leetx test run CLI integration (Python 3)', () => {
       'utf8',
     );
 
-    const passRun = await runCli(['test', 'run', '1', '--json'], ws);
+    const passRun = await runCli(['test', 'run', '1', '--timeout', '5000', '--json'], ws);
     expect(passRun.exitCode).toBe(0);
     expect(passRun.stderr).toContain('Warning:');
     const passJson = JSON.parse(passRun.stdout) as { passedCount: number; totalCount: number };

@@ -174,9 +174,16 @@ describe('WorkspaceManager & ProblemManager', () => {
     const workspace = new WorkspaceManager(root, storage);
 
     await workspace.initWorkspace();
-    const report = await workspace.runDoctor();
+    const initialState = await storage.readState();
+    expect(initialState.lastDoctorRunAt ?? null).toBeNull();
 
+    const noRecordReport = await workspace.runDoctor({ recordState: false });
+    expect(noRecordReport.hasErrors).toBe(false);
+    expect((await storage.readState()).lastDoctorRunAt ?? null).toBeNull();
+
+    const report = await workspace.runDoctor();
     expect(report.hasErrors).toBe(false);
+    expect(typeof (await storage.readState()).lastDoctorRunAt).toBe('string');
     expect(report.checks.some((c) => c.name === 'Node.js' && c.status === 'ok')).toBe(true);
     expect(report.checks.some((c) => c.name === 'Workspace' && c.status === 'ok')).toBe(true);
   });

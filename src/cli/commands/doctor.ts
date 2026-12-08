@@ -18,11 +18,12 @@ export function registerDoctorCommand(program: Command): void {
   program
     .command('doctor')
     .description('Verify Node.js, Git, workspace integrity, and language toolchains')
+    .option('--no-record', 'Skip updating lastDoctorRunAt in .leetx/state.json')
     .option('--json', 'Output diagnostics as JSON')
-    .action(async (options: { json?: boolean }, cmd: Command) => {
+    .action(async (options: { json?: boolean; record?: boolean }, cmd: Command) => {
       const globalOpts = cmd.optsWithGlobals<{ workspace?: string }>();
       const ctx = createCliContext(globalOpts.workspace);
-      const report = await ctx.workspaceManager.runDoctor();
+      const report = await ctx.workspaceManager.runDoctor({ recordState: options.record });
 
       if (options.json) {
         console.log(JSON.stringify(report, null, 2));

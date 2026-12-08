@@ -4,11 +4,13 @@ import path from 'node:path';
 import { CURRENT_SCHEMA_VERSION } from '../config/defaults.js';
 import {
   ApproachMetadataSchema,
+  type ProblemSignature,
   type TestCaseInput,
 } from '../config/schema.js';
 import type { ApproachManager } from '../core/approach-manager.js';
 import {
   ApproachNotFoundError,
+  ConfigValidationError,
   ConflictError,
   LeetxError,
   UnsupportedLanguageError,
@@ -24,18 +26,193 @@ import {
   validateJavaSource,
 } from '../languages/adapters/java.js';
 import { resolveLanguageDescriptor } from '../languages/catalog.js';
+import type {
+  GeneratedHarness,
+  LanguageAdapter,
+  ToolchainStatus,
+} from '../languages/language.interface.js';
 import type { LanguageRegistry } from '../languages/registry.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
 import { resolveProblemSubdirs, validateApproachName } from '../utils/paths.js';
-import { resolveExecutable } from '../utils/process.js';
+import { resolveExecutable, type ProcessRunResult } from '../utils/process.js';
 import { compareValues, normalizeHarnessValue } from './comparator.js';
-import { ExecutionEngine } from './engine.js';
+import { ExecutionEngine, type PreparedExecutionWorkspace } from './engine.js';
 import type {
   TestCaseResult,
   TestRunOptions,
   TestRunner,
   TestSuiteResult,
 } from './runner.interface.js';
+
+export const MIN_TEST_TIMEOUT_MS = 100;
+export const MAX_TEST_TIMEOUT_MS = 120_000;
+
+export function validateTestTimeoutMs(timeoutMs: number): number {
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < MIN_TEST_TIMEOUT_MS ||
+    timeoutMs > MAX_TEST_TIMEOUT_MS
+  ) {
+    throw new ConfigValidationError(
+      `Invalid timeout "${String(timeoutMs)}". Expected an integer between ${MIN_TEST_TIMEOUT_MS} and ${MAX_TEST_TIMEOUT_MS} ms.`,
+    );
+  }
+  return timeoutMs;
+}
+
+export function stripHarnessProtocolLines(stdout: string, nonce?: string): string {
+  if (!stdout) {
+    return '';
+  }
+  const protocolRegex = nonce
+    ? new RegExp(`^@@LEETX_${nonce}_(?:START|RESULT)@@`)
+    : /^@@LEETX_[a-fA-F0-9]+_(?:START|RESULT)@@/;
+  const filtered = stdout.split(/\r?\n/).filter((line) => !protocolRegex.test(line));
+  if (filtered.every((line) => line.length === 0)) {
+    return '';
+  }
+  return filtered.join('\n');
+}
+
+function formatMissingMethodHint(signature: ProblemSignature, entryFileName: string): string {
+  const paramSig = signature.params.map((p) => `${p.type} ${p.name}`).join(', ');
+  return ` Hint: Implement ${signature.className ?? 'Solution'}.${signature.methodName}(${paramSig}) -> ${signature.returnType} in ${entryFileName}.`;
+}
+
+function parseHarnessResultLine(line: string, resultPrefix: string): HarnessResultPayload | undefined {
+  if (!line.startsWith(resultPrefix)) {
+    return undefined;
+  }
+  const jsonPart = line.slice(resultPrefix.length);
+  try {
+    return JSON.parse(jsonPart) as HarnessResultPayload;
+  } catch {
+    return undefined;
+  }
+}
+
+export function classifyCaseExecutionResult(options: {
+  readonly testCase: TestCaseInput;
+  readonly proc: ProcessRunResult;
+  readonly parsedResult: HarnessResultPayload | undefined;
+  readonly nonce: string;
+  readonly timeoutMs: number;
+  readonly signature: ProblemSignature;
+  readonly entryFileName: string;
+  readonly userCopiedBasename: string;
+  readonly languageDisplayName: string;
+  readonly classifyHarnessFailure?:
+    | ((stderr: string, userEntryFileName: string) => 'internal' | 'user')
+    | undefined;
+}): TestCaseResult {
+  const {
+    testCase,
+    proc,
+    parsedResult,
+    nonce,
+    timeoutMs,
+    signature,
+    entryFileName,
+    userCopiedBasename,
+    languageDisplayName,
+    classifyHarnessFailure,
+  } = options;
+
+  const cleanProcStdout = stripHarnessProtocolLines(proc.stdout, nonce);
+
+  if (proc.timedOut) {
+    return {
+      caseId: testCase.id,
+      name: testCase.name,
+      passed: false,
+      expected: testCase.expected,
+      stdout: cleanProcStdout,
+      stderr: proc.stderr,
+      durationMs: proc.durationMs,
+      errorKind: 'timeout',
+      errorMessage: `Timed out after ${timeoutMs}ms`,
+    };
+  }
+
+  if (proc.outputLimitExceeded) {
+    return {
+      caseId: testCase.id,
+      name: testCase.name,
+      passed: false,
+      expected: testCase.expected,
+      stdout: cleanProcStdout,
+      stderr: proc.stderr,
+      durationMs: proc.durationMs,
+      errorKind: 'runtime',
+      errorMessage: 'Output limit exceeded during execution.',
+    };
+  }
+
+  if (!parsedResult) {
+    if (classifyHarnessFailure?.(proc.stderr, userCopiedBasename) === 'internal') {
+      const errDetail = proc.stderr.trim().slice(-800) || `exitCode=${proc.exitCode ?? 'null'}`;
+      throw new LeetxError(
+        'INTERNAL_HARNESS_ERROR',
+        `Internal ${languageDisplayName} harness error:\n${errDetail}`,
+      );
+    }
+
+    const stderrTail = proc.stderr.trim().slice(-400);
+    return {
+      caseId: testCase.id,
+      name: testCase.name,
+      passed: false,
+      expected: testCase.expected,
+      stdout: cleanProcStdout,
+      stderr: proc.stderr,
+      durationMs: proc.durationMs,
+      errorKind: 'runtime',
+      errorMessage: `Process exited without emitting a test result (exitCode=${proc.exitCode ?? 'null'}, signal=${proc.signal ?? 'none'})${stderrTail ? `: ${stderrTail}` : ''}`,
+    };
+  }
+
+  const userStdout = stripHarnessProtocolLines(parsedResult.userStdout ?? '', nonce);
+  const caseDurationMs =
+    typeof parsedResult.durationMs === 'number'
+      ? Math.round(parsedResult.durationMs * 1000) / 1000
+      : proc.durationMs;
+
+  if (!parsedResult.ok) {
+    const rawErrMsg = parsedResult.errorMessage ?? 'Runtime error';
+    const missingMethodHint = rawErrMsg.includes('not found')
+      ? formatMissingMethodHint(signature, entryFileName)
+      : '';
+    return {
+      caseId: testCase.id,
+      name: testCase.name,
+      passed: false,
+      expected: testCase.expected,
+      stdout: userStdout,
+      stderr: proc.stderr,
+      durationMs: caseDurationMs,
+      errorKind: parsedResult.errorKind ?? 'runtime',
+      errorMessage: `${rawErrMsg}${missingMethodHint}`,
+    };
+  }
+
+  const normalizedActual = normalizeHarnessValue(parsedResult.actual);
+  const passed = compareValues(testCase.expected, normalizedActual, testCase.comparisonMode);
+
+  return {
+    caseId: testCase.id,
+    name: testCase.name,
+    passed,
+    expected: testCase.expected,
+    actual: normalizedActual,
+    stdout: userStdout,
+    stderr: proc.stderr,
+    durationMs: caseDurationMs,
+    errorKind: passed ? undefined : 'assertion',
+    errorMessage: passed
+      ? undefined
+      : `Expected ${JSON.stringify(testCase.expected)}, got ${JSON.stringify(normalizedActual)}`,
+  };
+}
 
 export interface RunTestsRequest {
   readonly problemIdentifier?: number | string | undefined;
@@ -186,7 +363,7 @@ export class LeetxTestRunner implements TestRunner {
       );
     }
 
-    const timeoutMs = request.timeoutMs ?? config.testTimeoutMs;
+    const timeoutMs = validateTestTimeoutMs(request.timeoutMs ?? config.testTimeoutMs);
     const subdirs = resolveProblemSubdirs(problemDir, config.directories);
     const startedAt = performance.now();
 
@@ -206,215 +383,33 @@ export class LeetxTestRunner implements TestRunner {
           workDir: ws.srcDir,
         });
 
-        let compileDurationMs: number | undefined;
-        if (adapter.compile) {
-          const compileRes = await adapter.compile(
-            [ws.copiedSolutionPath, harness.entryFile, ...harness.extraFiles],
-            ws.buildDir,
-          );
-          compileDurationMs = compileRes.durationMs;
-
-          if (!compileRes.success) {
-            const origin = adapter.classifyHarnessFailure
-              ? adapter.classifyHarnessFailure(compileRes.stderr, path.basename(ws.copiedSolutionPath))
-              : language.id === 'java'
-                ? classifyJavacErrorOrigin(compileRes.stderr, path.basename(ws.copiedSolutionPath))
-                : 'compile';
-            if (origin === 'internal') {
-              throw new LeetxError(
-                'INTERNAL_HARNESS_ERROR',
-                `Internal ${language.displayName} harness compilation error:\n${compileRes.diagnosticSummary ?? compileRes.stderr}`,
-              );
-            }
-
-            const compileMsg =
-              compileRes.diagnosticSummary ?? (compileRes.stderr.trim() || 'Compilation failed');
-            const compileFailureResults: TestCaseResult[] = cases.map((testCase) => ({
-              caseId: testCase.id,
-              name: testCase.name,
-              passed: false,
-              expected: testCase.expected,
-              stdout: compileRes.stdout,
-              stderr: compileRes.stderr,
-              durationMs: 0,
-              errorKind: 'compile',
-              errorMessage: compileMsg,
-            }));
-
-            const suiteResult: TestSuiteResult = {
-              problemId: problem.id,
-              approachName: approach.name,
-              languageId: language.id,
-              suiteKind,
-              compileDurationMs,
-              totalDurationMs: Math.round(performance.now() - startedAt),
-              passedCount: 0,
-              totalCount: cases.length,
-              results: compileFailureResults,
-              ranAt: new Date().toISOString(),
-            };
-            return { ok: false, result: suiteResult };
-          }
+        const compiled = await this.compileInWorkspace({
+          adapter,
+          ws,
+          harness,
+          cases,
+          problemId: problem.id,
+          approachName: approach.name,
+          languageId: language.id,
+          languageDisplayName: language.displayName,
+          suiteKind,
+          startedAt,
+        });
+        if (compiled.failureOutcome) {
+          return compiled.failureOutcome;
         }
 
-        const resolveFallbackJavaCommand = async (nonce: string, caseFilePath: string) => {
-          const javaBin = runtimeStatus.runtimePath ?? (await resolveExecutable('java'));
-          if (!javaBin) {
-            throw new LeetxError('TOOLCHAIN_MISSING', 'java runtime executable not found on PATH.');
-          }
-          return {
-            command: javaBin,
-            args: [...JAVA_JVM_FLAGS, '-cp', ws.buildDir, JAVA_HARNESS_CLASS_NAME, nonce, caseFilePath],
-          };
-        };
-
-        const caseResults: TestCaseResult[] = [];
-        for (let i = 0; i < cases.length; i += 1) {
-          const testCase = cases[i]!;
-          const nonce = randomBytes(8).toString('hex');
-          const resultPrefix = `@@LEETX_${nonce}_RESULT@@`;
-          const caseFilePath = path.join(ws.workDir, `case-${i}.json`);
-          await writeFile(
-            caseFilePath,
-            JSON.stringify({ caseId: testCase.id, args: testCase.args }),
-            'utf8',
-          );
-
-          const execSpec = adapter.buildExecutionCommand
-            ? await adapter.buildExecutionCommand({
-                runtimeStatus,
-                buildDir: ws.buildDir,
-                harnessEntryFile: harness.entryFile,
-                nonce,
-                caseFilePath,
-              })
-            : await resolveFallbackJavaCommand(nonce, caseFilePath);
-
-          let parsedResult: HarnessResultPayload | undefined;
-          const proc = await ws.exec(
-            execSpec.command,
-            execSpec.args,
-            {
-              cwd: ws.workDir,
-              timeoutMs,
-              onStdoutLine: (line) => {
-                if (line.startsWith(resultPrefix)) {
-                  const jsonPart = line.slice(resultPrefix.length);
-                  try {
-                    parsedResult = JSON.parse(jsonPart) as HarnessResultPayload;
-                  } catch {
-                    // Treated below as missing/corrupt result.
-                  }
-                }
-              },
-            },
-          );
-
-          if (proc.timedOut) {
-            caseResults.push({
-              caseId: testCase.id,
-              name: testCase.name,
-              passed: false,
-              expected: testCase.expected,
-              stdout: proc.stdout,
-              stderr: proc.stderr,
-              durationMs: proc.durationMs,
-              errorKind: 'timeout',
-              errorMessage: `Timed out after ${timeoutMs}ms`,
-            });
-            continue;
-          }
-
-          if (proc.outputLimitExceeded) {
-            caseResults.push({
-              caseId: testCase.id,
-              name: testCase.name,
-              passed: false,
-              expected: testCase.expected,
-              stdout: proc.stdout,
-              stderr: proc.stderr,
-              durationMs: proc.durationMs,
-              errorKind: 'runtime',
-              errorMessage: 'Output limit exceeded during execution.',
-            });
-            continue;
-          }
-
-          if (!parsedResult) {
-            if (
-              adapter.classifyHarnessFailure?.(proc.stderr, path.basename(ws.copiedSolutionPath)) ===
-              'internal'
-            ) {
-              const errDetail =
-                proc.stderr.trim().slice(-800) || `exitCode=${proc.exitCode ?? 'null'}`;
-              throw new LeetxError(
-                'INTERNAL_HARNESS_ERROR',
-                `Internal ${language.displayName} harness error:\n${errDetail}`,
-              );
-            }
-
-            const stderrTail = proc.stderr.trim().slice(-400);
-            caseResults.push({
-              caseId: testCase.id,
-              name: testCase.name,
-              passed: false,
-              expected: testCase.expected,
-              stdout: proc.stdout,
-              stderr: proc.stderr,
-              durationMs: proc.durationMs,
-              errorKind: 'runtime',
-              errorMessage: `Process exited without emitting a test result (exitCode=${proc.exitCode ?? 'null'}, signal=${proc.signal ?? 'none'})${stderrTail ? `: ${stderrTail}` : ''}`,
-            });
-            continue;
-          }
-
-          const userStdout = parsedResult.userStdout ?? '';
-          const caseDurationMs =
-            typeof parsedResult.durationMs === 'number'
-              ? Math.round(parsedResult.durationMs * 1000) / 1000
-              : proc.durationMs;
-
-          if (!parsedResult.ok) {
-            const rawErrMsg = parsedResult.errorMessage ?? 'Runtime error';
-            const missingMethodHint = rawErrMsg.includes('not found')
-              ? ` Hint: Implement ${signature.className ?? 'Solution'}.${signature.methodName}(${signature.params.map((p) => `${p.type} ${p.name}`).join(', ')}) -> ${signature.returnType} in ${entryFileName}.`
-              : '';
-            caseResults.push({
-              caseId: testCase.id,
-              name: testCase.name,
-              passed: false,
-              expected: testCase.expected,
-              stdout: userStdout,
-              stderr: proc.stderr,
-              durationMs: caseDurationMs,
-              errorKind: parsedResult.errorKind ?? 'runtime',
-              errorMessage: `${rawErrMsg}${missingMethodHint}`,
-            });
-            continue;
-          }
-
-          const normalizedActual = normalizeHarnessValue(parsedResult.actual);
-          const passed = compareValues(
-            testCase.expected,
-            normalizedActual,
-            testCase.comparisonMode,
-          );
-
-          caseResults.push({
-            caseId: testCase.id,
-            name: testCase.name,
-            passed,
-            expected: testCase.expected,
-            actual: normalizedActual,
-            stdout: userStdout,
-            stderr: proc.stderr,
-            durationMs: caseDurationMs,
-            errorKind: passed ? undefined : 'assertion',
-            errorMessage: passed
-              ? undefined
-              : `Expected ${JSON.stringify(testCase.expected)}, got ${JSON.stringify(normalizedActual)}`,
-          });
-        }
+        const caseResults = await this.executeCasesInWorkspace({
+          adapter,
+          runtimeStatus,
+          ws,
+          harness,
+          cases,
+          timeoutMs,
+          signature,
+          entryFileName,
+          languageDisplayName: language.displayName,
+        });
 
         const passedCount = caseResults.filter((c) => c.passed).length;
         const suiteResult: TestSuiteResult = {
@@ -422,7 +417,7 @@ export class LeetxTestRunner implements TestRunner {
           approachName: approach.name,
           languageId: language.id,
           suiteKind,
-          compileDurationMs,
+          compileDurationMs: compiled.compileDurationMs,
           totalDurationMs: Math.round(performance.now() - startedAt),
           passedCount,
           totalCount: caseResults.length,
@@ -491,7 +486,186 @@ export class LeetxTestRunner implements TestRunner {
     return finalResult;
   }
 
+  private async compileInWorkspace(options: {
+    readonly adapter: LanguageAdapter;
+    readonly ws: PreparedExecutionWorkspace;
+    readonly harness: GeneratedHarness;
+    readonly cases: readonly TestCaseInput[];
+    readonly problemId: number;
+    readonly approachName: string;
+    readonly languageId: string;
+    readonly languageDisplayName: string;
+    readonly suiteKind: 'examples' | 'custom' | 'all';
+    readonly startedAt: number;
+  }): Promise<{
+    readonly compileDurationMs?: number;
+    readonly failureOutcome?: { readonly ok: false; readonly result: TestSuiteResult };
+  }> {
+    const {
+      adapter,
+      ws,
+      harness,
+      cases,
+      problemId,
+      approachName,
+      languageId,
+      languageDisplayName,
+      suiteKind,
+      startedAt,
+    } = options;
+
+    if (!adapter.compile) {
+      return {};
+    }
+
+    const compileRes = await adapter.compile(
+      [ws.copiedSolutionPath, harness.entryFile, ...harness.extraFiles],
+      ws.buildDir,
+    );
+    if (compileRes.success) {
+      return { compileDurationMs: compileRes.durationMs };
+    }
+
+    const userBasename = path.basename(ws.copiedSolutionPath);
+    const origin = adapter.classifyHarnessFailure
+      ? adapter.classifyHarnessFailure(compileRes.stderr, userBasename)
+      : languageId === 'java'
+        ? classifyJavacErrorOrigin(compileRes.stderr, userBasename)
+        : 'user';
+
+    if (origin === 'internal') {
+      throw new LeetxError(
+        'INTERNAL_HARNESS_ERROR',
+        `Internal ${languageDisplayName} harness compilation error:\n${compileRes.diagnosticSummary ?? compileRes.stderr}`,
+      );
+    }
+
+    const compileMsg =
+      compileRes.diagnosticSummary ?? (compileRes.stderr.trim() || 'Compilation failed');
+    const compileFailureResults: TestCaseResult[] = cases.map((testCase) => ({
+      caseId: testCase.id,
+      name: testCase.name,
+      passed: false,
+      expected: testCase.expected,
+      stdout: compileRes.stdout,
+      stderr: compileRes.stderr,
+      durationMs: 0,
+      errorKind: 'compile',
+      errorMessage: compileMsg,
+    }));
+
+    return {
+      compileDurationMs: compileRes.durationMs,
+      failureOutcome: {
+        ok: false,
+        result: {
+          problemId,
+          approachName,
+          languageId,
+          suiteKind,
+          compileDurationMs: compileRes.durationMs,
+          totalDurationMs: Math.round(performance.now() - startedAt),
+          passedCount: 0,
+          totalCount: cases.length,
+          results: compileFailureResults,
+          ranAt: new Date().toISOString(),
+        },
+      },
+    };
+  }
+
+  private async executeCasesInWorkspace(options: {
+    readonly adapter: LanguageAdapter;
+    readonly runtimeStatus: ToolchainStatus;
+    readonly ws: PreparedExecutionWorkspace;
+    readonly harness: GeneratedHarness;
+    readonly cases: readonly TestCaseInput[];
+    readonly timeoutMs: number;
+    readonly signature: ProblemSignature;
+    readonly entryFileName: string;
+    readonly languageDisplayName: string;
+  }): Promise<TestCaseResult[]> {
+    const {
+      adapter,
+      runtimeStatus,
+      ws,
+      harness,
+      cases,
+      timeoutMs,
+      signature,
+      entryFileName,
+      languageDisplayName,
+    } = options;
+    const userCopiedBasename = path.basename(ws.copiedSolutionPath);
+
+    const resolveCommand = async (nonce: string, caseFilePath: string) => {
+      if (adapter.buildExecutionCommand) {
+        return adapter.buildExecutionCommand({
+          runtimeStatus,
+          buildDir: ws.buildDir,
+          harnessEntryFile: harness.entryFile,
+          nonce,
+          caseFilePath,
+        });
+      }
+      const javaBin = runtimeStatus.runtimePath ?? (await resolveExecutable('java'));
+      if (!javaBin) {
+        throw new LeetxError('TOOLCHAIN_MISSING', 'java runtime executable not found on PATH.');
+      }
+      return {
+        command: javaBin,
+        args: [...JAVA_JVM_FLAGS, '-cp', ws.buildDir, JAVA_HARNESS_CLASS_NAME, nonce, caseFilePath],
+      };
+    };
+
+    const caseResults: TestCaseResult[] = [];
+    for (let i = 0; i < cases.length; i += 1) {
+      const testCase = cases[i]!;
+      const nonce = randomBytes(8).toString('hex');
+      const resultPrefix = `@@LEETX_${nonce}_RESULT@@`;
+      const caseFilePath = path.join(ws.workDir, `case-${i}.json`);
+      await writeFile(
+        caseFilePath,
+        JSON.stringify({ caseId: testCase.id, args: testCase.args }),
+        'utf8',
+      );
+
+      const execSpec = await resolveCommand(nonce, caseFilePath);
+      let parsedResult: HarnessResultPayload | undefined;
+      const proc = await ws.exec(execSpec.command, execSpec.args, {
+        cwd: ws.workDir,
+        timeoutMs,
+        onStdoutLine: (line) => {
+          const decoded = parseHarnessResultLine(line, resultPrefix);
+          if (decoded !== undefined) {
+            parsedResult = decoded;
+          }
+        },
+      });
+
+      caseResults.push(
+        classifyCaseExecutionResult({
+          testCase,
+          proc,
+          parsedResult,
+          nonce,
+          timeoutMs,
+          signature,
+          entryFileName,
+          userCopiedBasename,
+          languageDisplayName,
+          classifyHarnessFailure: adapter.classifyHarnessFailure?.bind(adapter),
+        }),
+      );
+    }
+
+    return caseResults;
+  }
+
   async runMatrix(request: RunMatrixRequest): Promise<TestMatrixResult> {
+    if (request.timeoutMs !== undefined) {
+      validateTestTimeoutMs(request.timeoutMs);
+    }
     const config = await this.storage.readConfig();
     const state = await this.storage.readState();
     const { problemDir, metadata: problem } = await this.problemManager.resolveProblemOrActive(

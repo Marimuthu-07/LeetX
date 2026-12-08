@@ -5,7 +5,6 @@ import { LeetxError } from '../../core/errors.js';
 import {
   resolveExecutable,
   runProcess,
-  type ProcessRunOptions,
   type ProcessRunResult,
 } from '../../utils/process.js';
 import { renderJavaStarterCode } from '../catalog.js';
@@ -34,7 +33,12 @@ import {
   type JavaSupportedType,
   type ValidatedJavaSignature,
 } from './java-harness.js';
-import { validateSignatureLongPrecision } from './shared.js';
+import {
+  classifyHarnessStderrOrigin,
+  firstProbeLine,
+  validateSignatureLongPrecision,
+  type ProcessProbeDeps,
+} from './shared.js';
 
 export {
   formatSupportedJavaTypes,
@@ -59,29 +63,13 @@ export const JAVA_JVM_FLAGS = [
   '-XX:TieredStopAtLevel=1',
 ] as const;
 
-export interface JavaProbeDeps {
-  readonly resolveExecutable: (command: string) => Promise<string | null>;
-  readonly runProcess: (
-    command: string,
-    args: readonly string[],
-    options?: ProcessRunOptions,
-  ) => Promise<ProcessRunResult>;
-  readonly timeoutMs?: number | undefined;
-}
+export type JavaProbeDeps = ProcessProbeDeps;
 
 const DEFAULT_JAVA_PROBE_DEPS: JavaProbeDeps = {
   resolveExecutable,
   runProcess,
   timeoutMs: 3000,
 };
-
-function firstLine(res: ProcessRunResult): string | undefined {
-  const combined = [res.stdout, res.stderr].filter((s) => s.trim().length > 0).join('\n');
-  return combined
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
-}
 
 /**
  * Strips // comments, /* comments, and string/char literals so package/class checks
@@ -174,13 +162,13 @@ export function classifyJavacErrorOrigin(
   stderr: string,
   userEntryFileName = 'Solution.java',
 ): 'compile' | 'internal' {
-  const mentionsGenerated =
-    stderr.includes(JAVA_HARNESS_FILE_NAME) || stderr.includes(JAVA_TYPES_FILE_NAME);
-  const mentionsUser = stderr.includes(userEntryFileName);
-  if (mentionsGenerated && !mentionsUser) {
-    return 'internal';
-  }
-  return 'compile';
+  return classifyHarnessStderrOrigin(
+    stderr,
+    [JAVA_HARNESS_FILE_NAME, JAVA_TYPES_FILE_NAME],
+    userEntryFileName,
+  ) === 'internal'
+    ? 'internal'
+    : 'compile';
 }
 
 export class JavaLanguageAdapter implements LanguageAdapter {
@@ -216,8 +204,8 @@ export class JavaLanguageAdapter implements LanguageAdapter {
 
     const javaOk = Boolean(javaRes && javaRes.found && !javaRes.timedOut && javaRes.exitCode === 0);
     const javacOk = Boolean(javacRes && javacRes.found && !javacRes.timedOut && javacRes.exitCode === 0);
-    const javaVer = javaRes ? firstLine(javaRes) : undefined;
-    const javacVer = javacRes ? firstLine(javacRes) : undefined;
+    const javaVer = javaRes ? firstProbeLine(javaRes) : undefined;
+    const javacVer = javacRes ? firstProbeLine(javacRes) : undefined;
 
     const tools: ToolchainToolCheck[] = [
       { name: 'java', ok: javaOk, path: javaBin ?? undefined, version: javaVer },

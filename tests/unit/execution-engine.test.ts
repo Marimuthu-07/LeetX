@@ -101,7 +101,7 @@ describe('runProcess hardening', () => {
 
     const lines: string[] = [];
     const result = await runProcess(process.execPath, ['-e', script], {
-      timeoutMs: 120,
+      timeoutMs: 400,
       killGraceMs: 80,
       settleDeadlineMs: 150,
       onStdoutLine: (line) => lines.push(line),

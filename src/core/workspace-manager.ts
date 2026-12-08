@@ -254,9 +254,10 @@ export class WorkspaceManager {
     return validated.data;
   }
 
-  async runDoctor(): Promise<DoctorReport> {
+  async runDoctor(options?: { readonly recordState?: boolean | undefined }): Promise<DoctorReport> {
     const checks: DoctorCheck[] = [];
     const checkedAt = new Date().toISOString();
+    const recordState = options?.recordState !== false;
 
     // 1. Node.js version check
     const nodeVersion = process.version;
@@ -319,11 +320,13 @@ export class WorkspaceManager {
             : `Config valid, but problems directory missing: ${problemsDir}`,
         });
 
-        await this.storage.writeState({
-          ...state,
-          lastDoctorRunAt: checkedAt,
-          updatedAt: checkedAt,
-        });
+        if (recordState) {
+          await this.storage.writeState({
+            ...state,
+            lastDoctorRunAt: checkedAt,
+            updatedAt: checkedAt,
+          });
+        }
       } catch (error) {
         checks.push({
           category: 'workspace',
