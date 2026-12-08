@@ -158,6 +158,12 @@ export function classifyCaseExecutionResult(options: {
     }
 
     const stderrTail = proc.stderr.trim().slice(-400);
+    const signalLabel =
+      proc.signal === 'SIGSEGV'
+        ? 'SIGSEGV (segmentation fault)'
+        : proc.signal === 'SIGABRT'
+          ? 'SIGABRT (aborted)'
+          : proc.signal ?? 'none';
     return {
       caseId: testCase.id,
       name: testCase.name,
@@ -167,7 +173,7 @@ export function classifyCaseExecutionResult(options: {
       stderr: proc.stderr,
       durationMs: proc.durationMs,
       errorKind: 'runtime',
-      errorMessage: `Process exited without emitting a test result (exitCode=${proc.exitCode ?? 'null'}, signal=${proc.signal ?? 'none'})${stderrTail ? `: ${stderrTail}` : ''}`,
+      errorMessage: `Process exited without emitting a test result (exitCode=${proc.exitCode ?? 'null'}, signal=${signalLabel})${stderrTail ? `: ${stderrTail}` : ''}`,
     };
   }
 

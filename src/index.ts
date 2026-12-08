@@ -7,6 +7,8 @@ export * from './core/signature-parser.js';
 export * from './core/submission-manager.js';
 export * from './core/test-case-manager.js';
 export * from './core/workspace-manager.js';
+export * from './languages/adapters/cpp-harness.js';
+export * from './languages/adapters/cpp.js';
 export * from './languages/adapters/java-harness.js';
 export * from './languages/adapters/java.js';
 export * from './languages/adapters/python-harness.js';

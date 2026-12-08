@@ -50,6 +50,7 @@ describe('signature-aware starter generation', () => {
   it('generates signature-aware Java and non-Java starters, falls back on unsupported Java types, and never overwrites', async () => {
     const javaDesc = resolveLanguageDescriptor('java')!;
     const pyDesc = resolveLanguageDescriptor('python3')!;
+    const cppDesc = resolveLanguageDescriptor('cpp')!;
 
     // 1. Without signature -> generic stub
     const genericJava = renderStarterTemplateWithInfo(javaDesc, {
@@ -131,6 +132,60 @@ describe('signature-aware starter generation', () => {
     });
     expect(fallbackPy.code).toContain('def cloneMap(self, graph):');
     expect(fallbackPy.fallbackNote).toContain('Map<String,Integer>');
+
+    // 3b. Signature-aware C++ starter includes headers, namespace, LeetCode refs, void in-place & fallback
+    const sigCpp = renderStarterTemplateWithInfo(cppDesc, {
+      problemId: 1,
+      problemTitle: 'Two Sum',
+      approachName: 'hashmap',
+      signature: {
+        kind: 'function',
+        className: 'Solution',
+        methodName: 'twoSum',
+        params: [
+          { name: 'nums', type: 'int[]' },
+          { name: 'target', type: 'int' },
+        ],
+        returnType: 'int[]',
+      },
+    });
+    expect(sigCpp.fallbackNote).toBeUndefined();
+    expect(sigCpp.code).toContain('#include <vector>');
+    expect(sigCpp.code).toContain('#include <string>');
+    expect(sigCpp.code).toContain('using namespace std;');
+    expect(sigCpp.code).toContain('vector<int> twoSum(vector<int>& nums, int target)');
+
+    const voidCpp = renderStarterTemplateWithInfo(cppDesc, {
+      problemId: 344,
+      problemTitle: 'Reverse String',
+      approachName: 'two-pointers',
+      signature: {
+        kind: 'function',
+        className: 'Solution',
+        methodName: 'reverseString',
+        params: [{ name: 's', type: 'char[]' }],
+        returnType: 'void',
+        mutates: 's',
+      },
+    });
+    expect(voidCpp.fallbackNote).toBeUndefined();
+    expect(voidCpp.code).toContain('void reverseString(vector<char>& s)');
+    expect(voidCpp.code).toContain('// TODO: Modify input in-place');
+
+    const fallbackCpp = renderStarterTemplateWithInfo(cppDesc, {
+      problemId: 2,
+      problemTitle: 'Clone Graph',
+      approachName: 'dfs',
+      signature: {
+        kind: 'function',
+        className: 'Solution',
+        methodName: 'cloneMap',
+        params: [{ name: 'graph', type: 'Map<String,Integer>' }],
+        returnType: 'Map<String,Integer>',
+      },
+    });
+    expect(fallbackCpp.code).toContain('// TODO: Implement cloneMap(graph)');
+    expect(fallbackCpp.fallbackNote).toContain('Map<String,Integer>');
 
     // 4. Unsupported Java type (e.g. Map<String,Integer>) falls back cleanly with a note
     const fallbackJava = renderStarterTemplateWithInfo(javaDesc, {
@@ -300,7 +355,60 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
     };
   }
 
-  it('runs --all-approaches matrix and executes java & python3 while skipping unverified languages', async () => {
+  function createFakeCppAdapter(): LanguageAdapter {
+    return {
+      id: 'cpp',
+      displayName: 'C++',
+      fileExtension: '.cpp',
+      defaultEntryFile: 'solution.cpp',
+      leetcodeSlug: 'cpp',
+      capabilities: {
+        compiled: true,
+        localExecution: true,
+        leetcodeSubmission: false,
+        formatter: false,
+      },
+      detectRuntime: async () => ({
+        languageId: 'cpp',
+        available: true,
+        runtimePath: process.execPath,
+        compilerPath: process.execPath,
+        version: 'g++ 16.2',
+        missingTools: [],
+      }),
+      generateStarter: () => 'class Solution {};\n',
+      generateHarness: async ({ workDir }) => {
+        const entryFile = path.join(workDir, 'leetx_harness.cpp');
+        await writeFile(entryFile, '// fake', 'utf8');
+        return { entryFile, extraFiles: [] };
+      },
+      compile: async () => ({
+        success: true,
+        artifactPath: '/tmp/fake-cpp-build/solution',
+        stdout: '',
+        stderr: '',
+        durationMs: 4,
+      }),
+      buildExecutionCommand: async ({ buildDir, nonce, caseFilePath }) => ({
+        command: path.join(buildDir, 'solution'),
+        args: [nonce, caseFilePath],
+      }),
+      execute: async () => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        outputLimitExceeded: false,
+        stdout: '',
+        stderr: '',
+        durationMs: 1,
+      }),
+      classifyError: () => 'unknown',
+    };
+  }
+
+  it('runs --all-approaches matrix and executes java, python3 & cpp while skipping unverified languages', async () => {
     const { storage, problems, approaches, submissions, tests } = await makeWorkspace();
     await tests.setProblemSignature({
       problemIdentifier: 1,
@@ -334,15 +442,21 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
       name: 'hashmap',
       language: 'python3',
     });
-    await approaches.addApproach({
+    const hashCpp = await approaches.addApproach({
       problemIdentifier: 1,
       name: 'hashmap',
       language: 'cpp',
+    });
+    await approaches.addApproach({
+      problemIdentifier: 1,
+      name: 'hashmap',
+      language: 'go',
     });
 
     await writeFile(brute.solutionFilePath, 'class Solution { /* FAIL_MARKER */ }\n', 'utf8');
     await writeFile(hashJava.solutionFilePath, 'class Solution { /* PASS_MARKER */ }\n', 'utf8');
     await writeFile(hashPy.solutionFilePath, '# PASS_MARKER\nclass Solution:\n    pass\n', 'utf8');
+    await writeFile(hashCpp.solutionFilePath, '// PASS_MARKER\nclass Solution {};\n', 'utf8');
 
     const registry = new LanguageRegistry({
       resolveExecutable: async () => process.execPath,
@@ -361,6 +475,7 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
     });
     registry.registerAdapter(createFakeJavaAdapter());
     registry.registerAdapter(createFakePythonAdapter());
+    registry.registerAdapter(createFakeCppAdapter());
 
     // Custom ExecutionEngine whose ws.exec returns a fake RESULT record based on copied solution content
     const fakeEngine = {
@@ -455,7 +570,7 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
       engine: fakeEngine,
     });
 
-    // 1. All approaches matrix: brute-force/java fails, hashmap/java + hashmap/python3 pass, hashmap/cpp skipped
+    // 1. All approaches matrix: brute-force/java fails, hashmap java+python3+cpp pass, hashmap/go skipped
     const matrix = await runner.runMatrix({
       problemIdentifier: 1,
       allApproaches: true,
@@ -463,15 +578,16 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
     });
 
     expect(matrix.hasFailures).toBe(true);
-    expect(matrix.entries).toHaveLength(4);
+    expect(matrix.entries).toHaveLength(5);
     expect(matrix.entries.find((e) => e.approachName === 'brute-force')?.status).toBe('failing');
     expect(matrix.entries.find((e) => e.approachName === 'hashmap' && e.languageId === 'java')?.status).toBe('passing');
     expect(matrix.entries.find((e) => e.approachName === 'hashmap' && e.languageId === 'python3')?.status).toBe('passing');
-    const cppEntry = matrix.entries.find((e) => e.languageId === 'cpp');
-    expect(cppEntry?.status).toBe('skipped');
-    expect(cppEntry?.reason).toBe('skipped: no runner');
+    expect(matrix.entries.find((e) => e.approachName === 'hashmap' && e.languageId === 'cpp')?.status).toBe('passing');
+    const goEntry = matrix.entries.find((e) => e.languageId === 'go');
+    expect(goEntry?.status).toBe('skipped');
+    expect(goEntry?.reason).toBe('skipped: no runner');
 
-    // 2. Single approach (--all-langs) where java & python3 pass and cpp is skipped -> hasFailures must be false!
+    // 2. Single approach (--all-langs) where java/python3/cpp pass and go is skipped -> hasFailures must be false!
     const hashOnlyMatrix = await runner.runMatrix({
       problemIdentifier: 1,
       approachName: 'hashmap',
@@ -480,7 +596,8 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
     });
     expect(hashOnlyMatrix.hasFailures).toBe(false);
     expect(hashOnlyMatrix.entries.map((e) => `${e.languageId}:${e.status}`)).toEqual([
-      'cpp:skipped',
+      'cpp:passing',
+      'go:skipped',
       'java:passing',
       'python3:passing',
     ]);

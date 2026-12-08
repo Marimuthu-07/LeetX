@@ -1,4 +1,9 @@
 import type { ProblemSignature } from '../config/schema.js';
+import {
+  getCppParamDeclType,
+  getCppReturnType,
+  validateCppSignature,
+} from './adapters/cpp-harness.js';
 import { validateJavaSignature } from './adapters/java-harness.js';
 import { validatePythonSignature } from './adapters/python-harness.js';
 import type { SupportedSignatureType } from './adapters/shared.js';
@@ -240,6 +245,69 @@ export function renderPythonStarterCode(
   }
 }
 
+export function renderCppStarterCode(
+  signature?: ProblemSignature,
+  headerComment?: string,
+): RenderedStarterResult {
+  const commentLines = headerComment ? [`// ${headerComment}`] : [];
+  const headerIncludes = ['#include <vector>', '#include <string>', '', 'using namespace std;', ''];
+
+  if (!signature) {
+    return {
+      code: [
+        ...commentLines,
+        ...headerIncludes,
+        'class Solution {',
+        'public:',
+        '    // TODO: Implement solve',
+        '};',
+        '',
+      ].join('\n'),
+    };
+  }
+
+  try {
+    const validated = validateCppSignature(signature);
+    const params = validated.params
+      .map((p) => `${getCppParamDeclType(p.type).replaceAll('std::', '')} ${p.name}`)
+      .join(', ');
+    const returnType = getCppReturnType(validated.returnType).replaceAll('std::', '');
+    const bodyLines =
+      validated.returnType === 'void'
+        ? ['        // TODO: Modify input in-place']
+        : ['        return {};'];
+
+    return {
+      code: [
+        ...commentLines,
+        ...headerIncludes,
+        'class Solution {',
+        'public:',
+        `    ${returnType} ${validated.methodName}(${params}) {`,
+        ...bodyLines,
+        '    }',
+        '};',
+        '',
+      ].join('\n'),
+    };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const paramNames = signature.params.map((p) => p.name).join(', ');
+    return {
+      code: [
+        ...commentLines,
+        ...headerIncludes,
+        'class Solution {',
+        'public:',
+        `    // TODO: Implement ${signature.methodName}(${paramNames})`,
+        '};',
+        '',
+      ].join('\n'),
+      fallbackNote: `C++ signature starter fell back to generic stub (${reason})`,
+    };
+  }
+}
+
 export function renderStarterTemplateWithInfo(
   descriptor: LanguageDescriptor,
   options: {
@@ -265,18 +333,7 @@ export function renderStarterTemplateWithInfo(
     case 'python3':
       return renderPythonStarterCode(sig, header);
     case 'cpp':
-      return {
-        code: [
-          `// ${header}`,
-          '#include <vector>',
-          '',
-          'class Solution {',
-          'public:',
-          `    // TODO: Implement ${methodName}(${paramNames.join(', ')})`,
-          '};',
-          '',
-        ].join('\n'),
-      };
+      return renderCppStarterCode(sig, header);
     case 'c':
       return {
         code: [

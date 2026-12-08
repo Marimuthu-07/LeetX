@@ -91,7 +91,10 @@ describe('leetx CLI integration (built dist/cli/index.js)', () => {
       doctorJson.languages.every(
         (l) =>
           l.catalogued &&
-          l.executionVerified === (l.descriptor.id === 'java' || l.descriptor.id === 'python3'),
+          l.executionVerified ===
+            (l.descriptor.id === 'java' ||
+              l.descriptor.id === 'python3' ||
+              l.descriptor.id === 'cpp'),
       ),
     ).toBe(true);
 

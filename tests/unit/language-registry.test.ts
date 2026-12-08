@@ -39,12 +39,12 @@ function okResult(stdout: string, stderr = ''): ProcessRunResult {
 }
 
 describe('LanguageRegistry', () => {
-  it('marks executionVerified=true for java and python3 ONLY and false for all other catalogued languages', async () => {
+  it('marks executionVerified=true for java, python3 and cpp ONLY and false for all other catalogued languages', async () => {
     const registry = createDefaultLanguageRegistry();
     const descriptors = registry.listDescriptors();
     expect(descriptors).toHaveLength(8);
 
-    const isVerified = (id: string) => id === 'java' || id === 'python3';
+    const isVerified = (id: string) => id === 'java' || id === 'python3' || id === 'cpp';
     for (const descriptor of descriptors) {
       expect(registry.isExecutionVerified(descriptor.id)).toBe(isVerified(descriptor.id));
     }

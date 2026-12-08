@@ -2,7 +2,7 @@
 
 Standalone, extensible, multi-language LeetCode practice management CLI.
 
-> **Current Status:** Phase 3b: Java + Python runners — local Java (`LeetxHarness`) and Python 3 (`python3 -I -B`, >= 3.8) test execution (`leetx test run`), signature-driven starters and type validation, comparison modes, hardened process-group timeouts, temp-dir isolation, and unified `LanguageRegistry`/`doctor`.
+> **Current Status:** Phase 3c: Java + Python + C++ runners — local Java (`LeetxHarness`), Python 3 (`python3 -I -B`, >= 3.8), and C++17 (`g++`/`clang++` `-std=c++17 -O2`) test execution (`leetx test run`), signature-driven starters and type validation, comparison modes, hardened process-group timeouts, temp-dir isolation, and unified `LanguageRegistry`/`doctor`.
 
 ## How the pieces fit
 
@@ -33,6 +33,7 @@ leetx test add 1 --args '[[3,3],6]' --expected '[0,1]' --suite custom --name dup
 ```bash
 leetx approach 1 add --name brute-force --lang java --time "O(n^2)" --space "O(1)"
 leetx approach 1 add --name hashmap --lang python3 --time "O(n)" --space "O(n)" --activate
+leetx approach 1 add --name hashmap --lang cpp --time "O(n)" --space "O(n)"
 ```
 
 Because a signature is already configured, LeetX generates signature-aware starter files (without overwriting existing files):
@@ -57,6 +58,23 @@ from typing import List, Optional
 class Solution:
     def twoSum(self, nums: List[int], target: int) -> List[int]:
         pass
+```
+
+C++ (`problems/0001-two-sum/approaches/hashmap/cpp/solution.cpp`):
+
+```cpp
+// Problem 1: Two Sum (hashmap)
+#include <vector>
+#include <string>
+
+using namespace std;
+
+class Solution {
+public:
+    vector<int> twoSum(vector<int>& nums, int target) {
+        return {};
+    }
+};
 ```
 
 ### 4. Edit solutions and run tests
@@ -91,40 +109,41 @@ leetx promote 1 --approach hashmap --lang python3 --force --yes
 
 | Error / Symptom | Cause | Fix |
 | --- | --- | --- |
-| `CONFLICTING_LEETCODE_TYPE` | `Solution.java` or `solution.py` declares its own `ListNode` or `TreeNode` class | Remove your custom `ListNode`/`TreeNode` definition; LeetX provides them automatically when the signature uses them |
+| `CONFLICTING_LEETCODE_TYPE` | `Solution.java`, `solution.py`, or `solution.cpp` declares its own `ListNode` or `TreeNode` (`class`/`struct`/`typedef`/`using`) | Remove your custom `ListNode`/`TreeNode` definition; LeetX provides them automatically when the signature uses them |
+| `CONFLICTING_ENTRYPOINT` | `solution.cpp` defines `main(...)` | Remove `main()` from `solution.cpp`; LeetX generates and compiles the harness `main()` |
 | `UNSUPPORTED_SIGNATURE_TYPE` | Signature uses a non-whitelisted type (e.g. `Map<String,Integer>`), `kind: "design"`, or `void` without a mutable target | Use a whitelisted type from the table below, and pass `--mutates <param>` or a mutable array/`List` parameter for `void` methods |
 | `Solution.<method>(...) not found` | Solution class is missing the expected method name, or parameter/return types do not match | Implement the method printed in the `Hint: Implement ...` line inside the target solution file |
 | `Timed out after <ms>ms` | Solution exceeded `config.testTimeoutMs` or `--timeout <ms>` | Optimize the loop/recursion or pass `leetx test run --timeout <ms>` (valid range `100..120000`) |
-| `TOOLCHAIN_MISSING` | Required runtime/compiler (`javac`, `java`, or `python3` >= 3.8) is not on `PATH` | Run `leetx doctor` (or `leetx doctor --no-record`) to see which binary is missing or below the minimum version |
+| `TOOLCHAIN_MISSING` | Required runtime/compiler (`javac`/`java`, `python3` >= 3.8, or C++17 `g++`/`clang++`) is not on `PATH` | Run `leetx doctor` (or `leetx doctor --no-record`) to see which binary is missing or below the minimum version |
 
 ## Supported Signature Types
 
-Only function-style signatures (`kind: "function"`, `className: "Solution"`) with the whitelisted types below are accepted by the Java and Python 3 test runners:
+Only function-style signatures (`kind: "function"`, `className: "Solution"`) with the whitelisted types below are accepted by the Java, Python 3, and C++ test runners:
 
-| Signature type | Java type | Python 3 type hint | Notes |
-| --- | --- | --- | --- |
-| `int` | `int` | `int` | 32-bit signed integer range |
-| `long` | `long` | `int` | Test values bounded to JS safe integers `±(2^53 - 1)` |
-| `double` | `double` | `float` | Supports `NaN` and `±Infinity` tags in test cases |
-| `boolean` | `boolean` | `bool` | Strict boolean |
-| `char` | `char` | `str` | Single-character string (`length == 1`) |
-| `String` | `String` | `str` | Nullable string |
-| `int[]` | `int[]` | `List[int]` | 1D array |
-| `long[]` | `long[]` | `List[int]` | Elements bounded to `±(2^53 - 1)` |
-| `double[]` | `double[]` | `List[float]` | 1D double array |
-| `boolean[]` | `boolean[]` | `List[bool]` | 1D boolean array |
-| `char[]` | `char[]` | `List[str]` | Array of 1-character strings |
-| `String[]` | `String[]` | `List[str]` | 1D string array |
-| `int[][]` | `int[][]` | `List[List[int]]` | 2D integer grid/matrix |
-| `String[][]` | `String[][]` | `List[List[str]]` | 2D string grid |
-| `char[][]` | `char[][]` | `List[List[str]]` | 2D char grid |
-| `List<Integer>` | `List<Integer>` | `List[int]` | Dynamic integer list |
-| `List<String>` | `List<String>` | `List[str]` | Dynamic string list |
-| `List<List<Integer>>` | `List<List<Integer>>` | `List[List[int]]` | Nested integer list |
-| `List<List<String>>` | `List<List<String>>` | `List[List[str]]` | Nested string list |
-| `ListNode` | `ListNode` | `Optional[ListNode]` | Linked list encoded as JSON array (`[]` for `null`); cyclic outputs rejected |
-| `TreeNode` | `TreeNode` | `Optional[TreeNode]` | Level-order binary tree array with `null`s (`[]` for empty) |
-| `void` | `void` | `None` | Return type only; inspects `--mutates <param>` or first mutable parameter |
+| Signature type | Java type | Python 3 type hint | C++ type (`param` / `return`) | Notes |
+| --- | --- | --- | --- | --- |
+| `int` | `int` | `int` | `int` / `int` | 32-bit signed integer range |
+| `long` | `long` | `int` | `long long` / `long long` | Test values bounded to JS safe integers `±(2^53 - 1)` |
+| `double` | `double` | `float` | `double` / `double` | Supports `NaN` and `±Infinity` tags in test cases |
+| `boolean` | `boolean` | `bool` | `bool` / `bool` | Strict boolean |
+| `char` | `char` | `str` | `char` / `char` | Single-character string (`length == 1`) |
+| `String` | `String` | `str` | `string` / `string` | Nullable string (`""` in C++ for `null`) |
+| `int[]` | `int[]` | `List[int]` | `vector<int>&` / `vector<int>` | 1D array |
+| `long[]` | `long[]` | `List[int]` | `vector<long long>&` / `vector<long long>` | Elements bounded to `±(2^53 - 1)` |
+| `double[]` | `double[]` | `List[float]` | `vector<double>&` / `vector<double>` | 1D double array |
+| `boolean[]` | `boolean[]` | `List[bool]` | `vector<bool>&` / `vector<bool>` | 1D boolean array |
+| `char[]` | `char[]` | `List[str]` | `vector<char>&` / `vector<char>` | Array of 1-character strings |
+| `String[]` | `String[]` | `List[str]` | `vector<string>&` / `vector<string>` | 1D string array |
+| `int[][]` | `int[][]` | `List[List[int]]` | `vector<vector<int>>&` / `vector<vector<int>>` | 2D integer grid/matrix |
+| `String[][]` | `String[][]` | `List[List[str]]` | `vector<vector<string>>&` / `vector<vector<string>>` | 2D string grid |
+| `char[][]` | `char[][]` | `List[List[str]]` | `vector<vector<char>>&` / `vector<vector<char>>` | 2D char grid |
+| `List<Integer>` | `List<Integer>` | `List[int]` | `vector<int>&` / `vector<int>` | Dynamic integer list |
+| `List<String>` | `List<String>` | `List[str]` | `vector<string>&` / `vector<string>` | Dynamic string list |
+| `List<List<Integer>>` | `List<List<Integer>>` | `List[List[int]]` | `vector<vector<int>>&` / `vector<vector<int>>` | Nested integer list |
+| `List<List<String>>` | `List<List<String>>` | `List[List[str]]` | `vector<vector<string>>&` / `vector<vector<string>>` | Nested string list |
+| `ListNode` | `ListNode` | `Optional[ListNode]` | `ListNode*` / `ListNode*` | Linked list encoded as JSON array (`[]` for `null`); cyclic outputs rejected |
+| `TreeNode` | `TreeNode` | `Optional[TreeNode]` | `TreeNode*` / `TreeNode*` | Level-order binary tree array with `null`s (`[]` for empty) |
+| `void` | `void` | `None` | `void` / `void` | Return type only; inspects `--mutates <param>` or first mutable parameter |
 
 ## Implemented Commands
 
@@ -157,8 +176,8 @@ leetx test run [id] [-a <approach>] [-l <language>] [--all-approaches] [--all-la
 - **No file locking:** Concurrent LeetX processes writing `.leetx/state.json` or `tests/examples.json` are not coordinated with advisory file locks.
 - **`leetx doctor` writes `lastDoctorRunAt` by default:** Running `doctor` on an initialized workspace updates `lastDoctorRunAt` and `updatedAt` in `.leetx/state.json`. Pass `--no-record` (`leetx doctor --no-record`) to run diagnostics read-only without modifying workspace state.
 - **Python isolated mode (`python3 -I -B`):** `python3 -I` ignores `PYTHONPATH` and the user site-packages directory (and `-B` disables `.pyc` bytecode generation), so only the Python standard library is available to solutions.
-- **Java & Python runner whitelist and precision limits:** Local execution supports Java and Python 3 (>= 3.8) function-style problems only, with scalars (`int`, `long`, `double`, `boolean`, `char`, `String`), 1D/2D arrays (`int[]`, `long[]`, `double[]`, `boolean[]`, `char[]`, `String[]`, `int[][]`, `String[][]`, `char[][]`), lists (`List<Integer>`, `List<String>`, `List<List<Integer>>`, `List<List<String>>`), `ListNode`, `TreeNode`, and in-place `void` methods (`--mutates`). Java solutions must define `class Solution` in the default package (`package ...;` is rejected), and neither language may redeclare `ListNode` or `TreeNode`. `long`/`long[]` test inputs and outputs are bounded to JS safe integers (`±(2^53 - 1)`), and unsupported types (`Map`, `Set`, `Node` with random/graph pointers, arbitrary generic nesting) or `design` problems fail upfront.
-- **No other language runners or remote LeetCode submission yet:** C++, C, JavaScript, TypeScript, C#, Go local execution and LeetCode API submission are not implemented yet.
+- **Java, Python 3 & C++17 runner whitelist and precision limits:** Local execution supports Java, Python 3 (>= 3.8), and C++17 (`g++`/`clang++` with `-std=c++17 -O2`) function-style problems only, with scalars (`int`, `long`, `double`, `boolean`, `char`, `String`), 1D/2D arrays (`int[]`, `long[]`, `double[]`, `boolean[]`, `char[]`, `String[]`, `int[][]`, `String[][]`, `char[][]`), lists (`List<Integer>`, `List<String>`, `List<List<Integer>>`, `List<List<String>>`), `ListNode`, `TreeNode`, and in-place `void` methods (`--mutates`). Java solutions must define `class Solution` in the default package (`package ...;` is rejected), C++ solutions must not define `main()`, and none of the three may redeclare `ListNode` or `TreeNode`. `long`/`long[]` test inputs and outputs are bounded to JS safe integers (`±(2^53 - 1)`), C++ `ListNode`/`TreeNode` heap allocations are reclaimed by the OS when each short-lived per-case binary exits, and unsupported types (`Map`, `Set`, `Node` with random/graph pointers, arbitrary generic nesting) or `design` problems fail upfront.
+- **No other language runners or remote LeetCode submission yet:** C, JavaScript, TypeScript, C#, Go local execution and LeetCode API submission are not implemented yet.
 
 ## Development
 

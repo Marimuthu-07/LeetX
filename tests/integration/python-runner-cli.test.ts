@@ -123,11 +123,11 @@ describe('leetx test run CLI integration (Python 3)', () => {
     expect(passJson.passedCount).toBe(1);
     expect(passJson.totalCount).toBe(1);
 
-    // Add an unverified language (cpp) and verify --all-langs runs python3 and skips cpp cleanly
+    // Add an unverified language (go) and verify --all-langs runs python3 and skips go cleanly
     expect(
       (
         await runCli(
-          ['approach', '1', 'add', '--name', 'hashmap', '--lang', 'cpp'],
+          ['approach', '1', 'add', '--name', 'hashmap', '--lang', 'go'],
           ws,
         )
       ).exitCode,

@@ -4,6 +4,7 @@ import {
   type ProcessRunOptions,
   type ProcessRunResult,
 } from '../utils/process.js';
+import { CppLanguageAdapter } from './adapters/cpp.js';
 import { JavaLanguageAdapter } from './adapters/java.js';
 import { detectPythonRuntime, PythonLanguageAdapter } from './adapters/python.js';
 import {
@@ -421,5 +422,6 @@ export function createDefaultLanguageRegistry(probeDeps?: ToolchainProbeDeps): L
   const registry = new LanguageRegistry(probeDeps);
   registry.registerAdapter(new JavaLanguageAdapter(probeDeps));
   registry.registerAdapter(new PythonLanguageAdapter(probeDeps));
+  registry.registerAdapter(new CppLanguageAdapter(probeDeps));
   return registry;
 }
