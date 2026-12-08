@@ -1,0 +1,152 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, describe, expect, it } from 'vitest';
+import { detectPythonRuntime } from '../../src/languages/adapters/python.js';
+
+const execFileAsync = promisify(execFile);
+const CLI_ENTRY = path.resolve(process.cwd(), 'dist', 'cli', 'index.js');
+
+const pyRuntime = await detectPythonRuntime();
+const hasPythonToolchain = pyRuntime.available;
+
+if (!hasPythonToolchain) {
+  console.info(
+    `[leetx] Skipping real python3 CLI integration test: ${pyRuntime.notes ?? 'Python >= 3.8 not found on PATH.'}`,
+  );
+}
+
+const itWithPython = hasPythonToolchain ? it : it.skip;
+const tempDirs: string[] = [];
+
+async function runCli(
+  args: readonly string[],
+  cwd: string,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_ENTRY, ...args], {
+      cwd,
+      env: { ...process.env, NO_COLOR: '1' },
+    });
+    return { stdout, stderr, exitCode: 0 };
+  } catch (error) {
+    const err = error as { stdout?: string; stderr?: string; code?: number };
+    return {
+      stdout: err.stdout ?? '',
+      stderr: err.stderr ?? '',
+      exitCode: typeof err.code === 'number' ? err.code : 1,
+    };
+  }
+}
+
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+describe('leetx test run CLI integration (Python 3)', () => {
+  itWithPython('runs Python tests via CLI (--json, stderr warning, pass/fail exit codes, and --all-langs matrix)', async () => {
+    const ws = await mkdtemp(path.join(os.tmpdir(), 'leetx-py-cli-'));
+    tempDirs.push(ws);
+
+    expect((await runCli(['init', '--yes', '--lang', 'python3'], ws)).exitCode).toBe(0);
+    expect((await runCli(['pick', '1', '--title', 'Two Sum', '--difficulty', 'easy'], ws)).exitCode).toBe(0);
+    expect(
+      (
+        await runCli(
+          [
+            'signature',
+            'set',
+            '1',
+            '--method',
+            'twoSum',
+            '--params',
+            'nums:int[],target:int',
+            '--returns',
+            'int[]',
+          ],
+          ws,
+        )
+      ).exitCode,
+    ).toBe(0);
+    expect(
+      (
+        await runCli(
+          ['test', 'add', '1', '--args', '[[2,7,11,15],9]', '--expected', '[0,1]'],
+          ws,
+        )
+      ).exitCode,
+    ).toBe(0);
+
+    expect(
+      (
+        await runCli(
+          ['approach', '1', 'add', '--name', 'hashmap', '--lang', 'python3', '--activate'],
+          ws,
+        )
+      ).exitCode,
+    ).toBe(0);
+
+    const solutionPath = path.join(
+      ws,
+      'problems',
+      '0001-two-sum',
+      'approaches',
+      'hashmap',
+      'python3',
+      'solution.py',
+    );
+    await writeFile(
+      solutionPath,
+      [
+        'from typing import List',
+        'class Solution:',
+        '    def twoSum(self, nums: List[int], target: int) -> List[int]:',
+        '        seen = {}',
+        '        for i, n in enumerate(nums):',
+        '            comp = target - n',
+        '            if comp in seen:',
+        '                return [seen[comp], i]',
+        '            seen[n] = i',
+        '        return []',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const passRun = await runCli(['test', 'run', '1', '--json'], ws);
+    expect(passRun.exitCode).toBe(0);
+    expect(passRun.stderr).toContain('Warning:');
+    const passJson = JSON.parse(passRun.stdout) as { passedCount: number; totalCount: number };
+    expect(passJson.passedCount).toBe(1);
+    expect(passJson.totalCount).toBe(1);
+
+    // Add an unverified language (cpp) and verify --all-langs runs python3 and skips cpp cleanly
+    expect(
+      (
+        await runCli(
+          ['approach', '1', 'add', '--name', 'hashmap', '--lang', 'cpp'],
+          ws,
+        )
+      ).exitCode,
+    ).toBe(0);
+
+    const matrixRun = await runCli(['test', 'run', '1', '--all-langs'], ws);
+    expect(matrixRun.exitCode).toBe(0);
+    expect(matrixRun.stdout).toContain('python3');
+    expect(matrixRun.stdout).toContain('passing');
+    expect(matrixRun.stdout).toContain('skipped: no runner');
+
+    // Failing solution exits non-zero
+    await writeFile(
+      solutionPath,
+      'class Solution:\n    def twoSum(self, nums, target):\n        return [0, 0]\n',
+      'utf8',
+    );
+    const failRun = await runCli(['test', 'run', '1', '-l', 'python3'], ws);
+    expect(failRun.exitCode).toBe(1);
+    expect(failRun.stdout).toContain('[FAIL]');
+    expect(failRun.stdout).toContain('0/1 passed');
+  }, 30000);
+});

@@ -39,20 +39,21 @@ function okResult(stdout: string, stderr = ''): ProcessRunResult {
 }
 
 describe('LanguageRegistry', () => {
-  it('marks executionVerified=true for java ONLY and false for all other catalogued languages', async () => {
+  it('marks executionVerified=true for java and python3 ONLY and false for all other catalogued languages', async () => {
     const registry = createDefaultLanguageRegistry();
     const descriptors = registry.listDescriptors();
     expect(descriptors).toHaveLength(8);
 
+    const isVerified = (id: string) => id === 'java' || id === 'python3';
     for (const descriptor of descriptors) {
-      expect(registry.isExecutionVerified(descriptor.id)).toBe(descriptor.id === 'java');
+      expect(registry.isExecutionVerified(descriptor.id)).toBe(isVerified(descriptor.id));
     }
 
     const detected = await registry.detectAll();
     expect(detected).toHaveLength(8);
     for (const entry of detected) {
       expect(entry.catalogued).toBe(true);
-      expect(entry.executionVerified).toBe(entry.descriptor.id === 'java');
+      expect(entry.executionVerified).toBe(isVerified(entry.descriptor.id));
     }
   });
 
@@ -132,7 +133,7 @@ describe('LanguageRegistry', () => {
     expect(csharp?.toolchain.notes).toContain('no .NET SDKs');
   });
 
-  it('rejects Python 2 fallback and accepts Python 3 fallback', async () => {
+  it('rejects Python 2 and Python < 3.8 fallback, accepts Python >= 3.8 fallback, and handles stderr versions', async () => {
     const py2Deps: ToolchainProbeDeps = {
       resolveExecutable: async (cmd) => (cmd === 'python' ? '/usr/bin/python' : null),
       runProcess: async () => okResult('', 'Python 2.7.18\n'),
@@ -143,14 +144,26 @@ describe('LanguageRegistry', () => {
     expect(py2?.toolchain.missing).toEqual(['python3']);
     expect(py2?.toolchain.notes).toContain('Python 2.7.18');
 
+    const py37Deps: ToolchainProbeDeps = {
+      resolveExecutable: async (cmd) => (cmd === 'python3' ? '/usr/bin/python3' : null),
+      runProcess: async () => okResult('Python 3.7.9\n'),
+    };
+    const py37Registry = new LanguageRegistry(py37Deps);
+    const py37 = await py37Registry.detectLanguage('python3');
+    expect(py37?.toolchain.detected).toBe(false);
+    expect(py37?.toolchain.missing).toEqual(['python3']);
+    expect(py37?.toolchain.notes).toContain('Python 3.7.9');
+    expect(py37?.toolchain.notes).toContain('3.8');
+
     const py3Deps: ToolchainProbeDeps = {
       resolveExecutable: async (cmd) => (cmd === 'python' ? '/usr/bin/python' : null),
-      runProcess: async () => okResult('Python 3.12.4\n'),
+      runProcess: async () => okResult('', 'Python 3.8.19\n'),
     };
     const py3Registry = new LanguageRegistry(py3Deps);
     const py3 = await py3Registry.detectLanguage('python3');
     expect(py3?.toolchain.detected).toBe(true);
     expect(py3?.toolchain.tools[0]?.name).toBe('python');
+    expect(py3?.toolchain.tools[0]?.version).toBe('Python 3.8.19');
   });
 
   it('handles probe timeouts and throws in one probe without breaking other probes', async () => {

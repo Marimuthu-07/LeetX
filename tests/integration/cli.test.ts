@@ -78,13 +78,16 @@ describe('leetx CLI integration (built dist/cli/index.js)', () => {
     expect(doctorJson.languages).toHaveLength(8);
     expect(
       doctorJson.languages.every(
-        (l) => l.catalogued && l.executionVerified === (l.descriptor.id === 'java'),
+        (l) =>
+          l.catalogued &&
+          l.executionVerified === (l.descriptor.id === 'java' || l.descriptor.id === 'python3'),
       ),
     ).toBe(true);
 
     const doctorTextRes = await runCli(['doctor'], ws);
     expect(doctorTextRes.exitCode).toBe(0);
     expect(doctorTextRes.stdout).toContain('local execution: not implemented yet');
+    expect(doctorTextRes.stdout).toMatch(/(execution verified|runner implemented \(toolchain missing\))/);
     expect(doctorTextRes.stdout.toLowerCase()).not.toContain('supported');
 
     // Pick problems

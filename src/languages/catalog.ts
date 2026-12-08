@@ -1,5 +1,7 @@
 import type { ProblemSignature } from '../config/schema.js';
 import { validateJavaSignature } from './adapters/java-harness.js';
+import { validatePythonSignature } from './adapters/python-harness.js';
+import type { SupportedSignatureType } from './adapters/shared.js';
 
 export interface LanguageDescriptor {
   readonly id: string;
@@ -151,6 +153,93 @@ export function renderJavaStarterCode(
   }
 }
 
+const PYTHON_TYPE_HINTS: Record<SupportedSignatureType, string> = {
+  int: 'int',
+  long: 'int',
+  double: 'float',
+  boolean: 'bool',
+  char: 'str',
+  String: 'str',
+  'int[]': 'List[int]',
+  'long[]': 'List[int]',
+  'double[]': 'List[float]',
+  'boolean[]': 'List[bool]',
+  'char[]': 'List[str]',
+  'String[]': 'List[str]',
+  'int[][]': 'List[List[int]]',
+  'String[][]': 'List[List[str]]',
+  'char[][]': 'List[List[str]]',
+  'List<Integer>': 'List[int]',
+  'List<String>': 'List[str]',
+  'List<List<Integer>>': 'List[List[int]]',
+  'List<List<String>>': 'List[List[str]]',
+  ListNode: 'Optional[ListNode]',
+  TreeNode: 'Optional[TreeNode]',
+  void: 'None',
+};
+
+export function renderPythonStarterCode(
+  signature?: ProblemSignature,
+  headerComment?: string,
+): RenderedStarterResult {
+  const commentLines = headerComment ? [`# ${headerComment}`] : [];
+
+  if (!signature) {
+    return {
+      code: [
+        ...commentLines,
+        'class Solution:',
+        '    def solve(self):',
+        '        pass',
+        '',
+      ].join('\n'),
+    };
+  }
+
+  try {
+    const validated = validatePythonSignature(signature);
+    const paramHints = validated.params.map(
+      (p) => `${p.name}: ${PYTHON_TYPE_HINTS[p.type]}`,
+    );
+    const returnHint = PYTHON_TYPE_HINTS[validated.returnType];
+    const allHints = [returnHint, ...paramHints];
+    const needsTyping = allHints.some(
+      (hint) => hint.includes('List[') || hint.includes('Optional['),
+    );
+    const importLines = needsTyping ? ['from typing import List, Optional', ''] : [];
+    const pyParams = ['self', ...paramHints].join(', ');
+    const bodyLines =
+      validated.returnType === 'void'
+        ? ['        # TODO: Modify input in-place', '        pass']
+        : ['        pass'];
+
+    return {
+      code: [
+        ...commentLines,
+        ...importLines,
+        'class Solution:',
+        `    def ${validated.methodName}(${pyParams}) -> ${returnHint}:`,
+        ...bodyLines,
+        '',
+      ].join('\n'),
+    };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const pyParams = ['self', ...signature.params.map((p) => p.name)].join(', ');
+    return {
+      code: [
+        ...commentLines,
+        'class Solution:',
+        `    def ${signature.methodName}(${pyParams}):`,
+        `        # TODO: Implement ${signature.methodName}`,
+        '        pass',
+        '',
+      ].join('\n'),
+      fallbackNote: `Python signature starter fell back to generic stub (${reason})`,
+    };
+  }
+}
+
 export function renderStarterTemplateWithInfo(
   descriptor: LanguageDescriptor,
   options: {
@@ -173,18 +262,8 @@ export function renderStarterTemplateWithInfo(
   switch (descriptor.id) {
     case 'java':
       return renderJavaStarterCode(sig, header);
-    case 'python3': {
-      const pyParams = ['self', ...paramNames].join(', ');
-      return {
-        code: [
-          `# ${header}`,
-          'class Solution:',
-          `    def ${methodName}(${pyParams}):`,
-          '        pass',
-          '',
-        ].join('\n'),
-      };
-    }
+    case 'python3':
+      return renderPythonStarterCode(sig, header);
     case 'cpp':
       return {
         code: [

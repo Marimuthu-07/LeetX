@@ -1,37 +1,23 @@
 import type { ProblemSignature } from '../../config/schema.js';
-import { LeetxError } from '../../core/errors.js';
+import {
+  formatSupportedTypes,
+  SUPPORTED_PARAM_TYPES,
+  SUPPORTED_SIGNATURE_TYPES,
+  validateLanguageIdentifier,
+  validateWhitelistedSignature,
+  type SupportedParamType,
+  type SupportedSignatureType,
+  type ValidatedSignature,
+} from './shared.js';
 
-export const JAVA_SUPPORTED_PARAM_TYPES = [
-  'int',
-  'long',
-  'double',
-  'boolean',
-  'char',
-  'String',
-  'int[]',
-  'long[]',
-  'double[]',
-  'boolean[]',
-  'char[]',
-  'String[]',
-  'int[][]',
-  'String[][]',
-  'char[][]',
-  'List<Integer>',
-  'List<String>',
-  'List<List<Integer>>',
-  'List<List<String>>',
-  'ListNode',
-  'TreeNode',
-] as const;
+export const JAVA_SUPPORTED_PARAM_TYPES = SUPPORTED_PARAM_TYPES;
+export const JAVA_SUPPORTED_TYPES = SUPPORTED_SIGNATURE_TYPES;
 
-export const JAVA_SUPPORTED_TYPES = [...JAVA_SUPPORTED_PARAM_TYPES, 'void'] as const;
-
-export type JavaSupportedParamType = (typeof JAVA_SUPPORTED_PARAM_TYPES)[number];
-export type JavaSupportedType = (typeof JAVA_SUPPORTED_TYPES)[number];
+export type JavaSupportedParamType = SupportedParamType;
+export type JavaSupportedType = SupportedSignatureType;
 
 export function formatSupportedJavaTypes(): string {
-  return JAVA_SUPPORTED_TYPES.join(', ');
+  return formatSupportedTypes();
 }
 
 interface JavaTypeMapping {
@@ -64,30 +50,6 @@ const JAVA_TYPE_MAP = new Map<string, JavaTypeMapping>([
   ['void', { classLiteral: 'void.class', key: 'void' }],
 ]);
 
-const ARRAY_JAVA_TYPES = new Set<string>([
-  'int[]',
-  'long[]',
-  'double[]',
-  'boolean[]',
-  'char[]',
-  'String[]',
-  'int[][]',
-  'String[][]',
-  'char[][]',
-]);
-
-const MUTABLE_JAVA_TYPES = new Set<string>([
-  ...ARRAY_JAVA_TYPES,
-  'List<Integer>',
-  'List<String>',
-  'List<List<Integer>>',
-  'List<List<String>>',
-  'ListNode',
-  'TreeNode',
-]);
-
-const JAVA_IDENTIFIER_REGEX = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
-
 const JAVA_KEYWORDS = new Set([
   'abstract', 'assert', 'boolean', 'break', 'byte', 'case', 'catch', 'char', 'class', 'const',
   'continue', 'default', 'do', 'double', 'else', 'enum', 'extends', 'final', 'finally', 'float',
@@ -102,125 +64,17 @@ export const JAVA_HARNESS_FILE_NAME = 'LeetxHarness.java';
 export const JAVA_HARNESS_CLASS_NAME = 'LeetxHarness';
 export const JAVA_TYPES_FILE_NAME = 'LeetxTypes.java';
 
-export interface ValidatedJavaSignature {
-  readonly className: 'Solution';
-  readonly methodName: string;
-  readonly params: readonly { readonly name: string; readonly type: JavaSupportedParamType }[];
-  readonly returnType: JavaSupportedType;
-  readonly mutatedParamIndex: number;
-  readonly effectiveReturnType: JavaSupportedParamType;
-  readonly usesListNode: boolean;
-  readonly usesTreeNode: boolean;
-}
+export type ValidatedJavaSignature = ValidatedSignature;
 
 export function validateJavaIdentifier(name: string, label: string): string {
-  const trimmed = name.trim();
-  if (!JAVA_IDENTIFIER_REGEX.test(trimmed)) {
-    throw new LeetxError(
-      'INVALID_IDENTIFIER',
-      `Invalid Java ${label} "${name}": must match ${JAVA_IDENTIFIER_REGEX.source}.`,
-    );
-  }
-  if (JAVA_KEYWORDS.has(trimmed)) {
-    throw new LeetxError(
-      'INVALID_IDENTIFIER',
-      `Invalid Java ${label} "${name}": Java reserved keyword is not allowed.`,
-    );
-  }
-  return trimmed;
+  return validateLanguageIdentifier(name, label, JAVA_KEYWORDS, 'Java');
 }
 
 export function validateJavaSignature(signature: ProblemSignature): ValidatedJavaSignature {
-  if (signature.kind !== 'function') {
-    throw new LeetxError(
-      'UNSUPPORTED_SIGNATURE_TYPE',
-      `Java runner supports only function-style problems ("design" problems are not supported). Supported Java types: ${formatSupportedJavaTypes()}.`,
-    );
-  }
-
-  const className = (signature.className ?? 'Solution').trim();
-  if (className !== 'Solution') {
-    throw new LeetxError(
-      'UNSUPPORTED_SIGNATURE_TYPE',
-      `Java runner requires className "Solution", received "${className}". Supported Java types: ${formatSupportedJavaTypes()}.`,
-    );
-  }
-
-  const methodName = validateJavaIdentifier(signature.methodName, 'method name');
-
-  const params = signature.params.map((p) => {
-    if (p.type === 'void' || !JAVA_TYPE_MAP.has(p.type)) {
-      throw new LeetxError(
-        'UNSUPPORTED_SIGNATURE_TYPE',
-        `Unsupported Java parameter type "${p.type}" for "${p.name}". Supported Java types: ${formatSupportedJavaTypes()}.`,
-      );
-    }
-    return { name: p.name, type: p.type as JavaSupportedParamType };
+  return validateWhitelistedSignature(signature, {
+    languageLabel: 'Java',
+    keywords: JAVA_KEYWORDS,
   });
-
-  const retMapping = JAVA_TYPE_MAP.get(signature.returnType);
-  if (!retMapping) {
-    throw new LeetxError(
-      'UNSUPPORTED_SIGNATURE_TYPE',
-      `Unsupported Java return type "${signature.returnType}". Supported Java types: ${formatSupportedJavaTypes()}.`,
-    );
-  }
-
-  let mutatedParamIndex = -1;
-  let effectiveReturnType: JavaSupportedParamType;
-
-  if (retMapping.key === 'void') {
-    if (signature.mutates !== undefined) {
-      mutatedParamIndex = params.findIndex((p) => p.name === signature.mutates);
-      if (mutatedParamIndex === -1) {
-        throw new LeetxError(
-          'UNSUPPORTED_SIGNATURE_TYPE',
-          `Signature specifies mutates="${signature.mutates}", which does not match any parameter. Supported Java types: ${formatSupportedJavaTypes()}.`,
-        );
-      }
-      const targetType = params[mutatedParamIndex]!.type;
-      if (!MUTABLE_JAVA_TYPES.has(targetType)) {
-        throw new LeetxError(
-          'UNSUPPORTED_SIGNATURE_TYPE',
-          `Cannot use mutates="${signature.mutates}" on non-mutable type "${targetType}"; expected an array or List type. Supported Java types: ${formatSupportedJavaTypes()}.`,
-        );
-      }
-      effectiveReturnType = targetType;
-    } else {
-      mutatedParamIndex = params.findIndex((p) => MUTABLE_JAVA_TYPES.has(p.type));
-      if (mutatedParamIndex === -1) {
-        throw new LeetxError(
-          'UNSUPPORTED_SIGNATURE_TYPE',
-          `Java "void" return type requires --mutates <param> or at least one mutable array/List parameter. Supported Java types: ${formatSupportedJavaTypes()}.`,
-        );
-      }
-      effectiveReturnType = params[mutatedParamIndex]!.type;
-    }
-  } else {
-    if (signature.mutates !== undefined) {
-      throw new LeetxError(
-        'UNSUPPORTED_SIGNATURE_TYPE',
-        `Signature specifies mutates="${signature.mutates}" with non-void return type "${retMapping.key}". Supported Java types: ${formatSupportedJavaTypes()}.`,
-      );
-    }
-    effectiveReturnType = retMapping.key as JavaSupportedParamType;
-  }
-
-  const usesListNode =
-    params.some((p) => p.type === 'ListNode') || retMapping.key === 'ListNode';
-  const usesTreeNode =
-    params.some((p) => p.type === 'TreeNode') || retMapping.key === 'TreeNode';
-
-  return {
-    className: 'Solution',
-    methodName,
-    params,
-    returnType: retMapping.key,
-    mutatedParamIndex,
-    effectiveReturnType,
-    usesListNode,
-    usesTreeNode,
-  };
 }
 
 export function renderLeetxTypesSource(options: {

@@ -85,7 +85,7 @@ interface HarnessResultPayload {
   readonly durationMs?: number;
   readonly userStdout?: string;
   readonly actual?: unknown;
-  readonly errorKind?: 'runtime';
+  readonly errorKind?: 'compile' | 'runtime';
   readonly errorMessage?: string;
 }
 
@@ -166,7 +166,10 @@ export class LeetxTestRunner implements TestRunner {
     const entryFileName =
       approach.languages[language.id]?.entryFile ?? path.basename(filePath);
 
-    if (language.id === 'java') {
+    if (adapter.validateBeforeExecution) {
+      const userSource = await readFile(filePath, 'utf8');
+      adapter.validateBeforeExecution({ signature, sourceCode: userSource, cases });
+    } else if (language.id === 'java') {
       validateJavaSignature(signature);
       const userSource = await readFile(filePath, 'utf8');
       validateJavaSource(userSource);
@@ -212,17 +215,16 @@ export class LeetxTestRunner implements TestRunner {
           compileDurationMs = compileRes.durationMs;
 
           if (!compileRes.success) {
-            if (language.id === 'java') {
-              const origin = classifyJavacErrorOrigin(
-                compileRes.stderr,
-                path.basename(ws.copiedSolutionPath),
+            const origin = adapter.classifyHarnessFailure
+              ? adapter.classifyHarnessFailure(compileRes.stderr, path.basename(ws.copiedSolutionPath))
+              : language.id === 'java'
+                ? classifyJavacErrorOrigin(compileRes.stderr, path.basename(ws.copiedSolutionPath))
+                : 'compile';
+            if (origin === 'internal') {
+              throw new LeetxError(
+                'INTERNAL_HARNESS_ERROR',
+                `Internal ${language.displayName} harness compilation error:\n${compileRes.diagnosticSummary ?? compileRes.stderr}`,
               );
-              if (origin === 'internal') {
-                throw new LeetxError(
-                  'INTERNAL_HARNESS_ERROR',
-                  `Internal Java harness compilation error:\n${compileRes.diagnosticSummary ?? compileRes.stderr}`,
-                );
-              }
             }
 
             const compileMsg =
@@ -255,10 +257,16 @@ export class LeetxTestRunner implements TestRunner {
           }
         }
 
-        const javaBin = runtimeStatus.runtimePath ?? (await resolveExecutable('java'));
-        if (!javaBin) {
-          throw new LeetxError('TOOLCHAIN_MISSING', 'java runtime executable not found on PATH.');
-        }
+        const resolveFallbackJavaCommand = async (nonce: string, caseFilePath: string) => {
+          const javaBin = runtimeStatus.runtimePath ?? (await resolveExecutable('java'));
+          if (!javaBin) {
+            throw new LeetxError('TOOLCHAIN_MISSING', 'java runtime executable not found on PATH.');
+          }
+          return {
+            command: javaBin,
+            args: [...JAVA_JVM_FLAGS, '-cp', ws.buildDir, JAVA_HARNESS_CLASS_NAME, nonce, caseFilePath],
+          };
+        };
 
         const caseResults: TestCaseResult[] = [];
         for (let i = 0; i < cases.length; i += 1) {
@@ -272,10 +280,20 @@ export class LeetxTestRunner implements TestRunner {
             'utf8',
           );
 
+          const execSpec = adapter.buildExecutionCommand
+            ? await adapter.buildExecutionCommand({
+                runtimeStatus,
+                buildDir: ws.buildDir,
+                harnessEntryFile: harness.entryFile,
+                nonce,
+                caseFilePath,
+              })
+            : await resolveFallbackJavaCommand(nonce, caseFilePath);
+
           let parsedResult: HarnessResultPayload | undefined;
           const proc = await ws.exec(
-            javaBin,
-            [...JAVA_JVM_FLAGS, '-cp', ws.buildDir, JAVA_HARNESS_CLASS_NAME, nonce, caseFilePath],
+            execSpec.command,
+            execSpec.args,
             {
               cwd: ws.workDir,
               timeoutMs,
@@ -323,6 +341,18 @@ export class LeetxTestRunner implements TestRunner {
           }
 
           if (!parsedResult) {
+            if (
+              adapter.classifyHarnessFailure?.(proc.stderr, path.basename(ws.copiedSolutionPath)) ===
+              'internal'
+            ) {
+              const errDetail =
+                proc.stderr.trim().slice(-800) || `exitCode=${proc.exitCode ?? 'null'}`;
+              throw new LeetxError(
+                'INTERNAL_HARNESS_ERROR',
+                `Internal ${language.displayName} harness error:\n${errDetail}`,
+              );
+            }
+
             const stderrTail = proc.stderr.trim().slice(-400);
             caseResults.push({
               caseId: testCase.id,

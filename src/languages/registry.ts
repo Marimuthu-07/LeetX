@@ -5,6 +5,7 @@ import {
   type ProcessRunResult,
 } from '../utils/process.js';
 import { JavaLanguageAdapter } from './adapters/java.js';
+import { detectPythonRuntime, PythonLanguageAdapter } from './adapters/python.js';
 import {
   resolveLanguageDescriptor,
   SUPPORTED_LANGUAGES,
@@ -57,18 +58,6 @@ function firstOutputLine(res: ProcessRunResult): string | undefined {
     .map((line) => line.trim())
     .find(Boolean);
   return first || undefined;
-}
-
-function parsePythonMajorVersion(versionText: string | undefined): number | null {
-  if (!versionText) {
-    return null;
-  }
-  const match = /Python\s+(\d+)\./i.exec(versionText);
-  if (!match?.[1]) {
-    return null;
-  }
-  const major = Number(match[1]);
-  return Number.isInteger(major) ? major : null;
 }
 
 export class LanguageRegistry {
@@ -296,55 +285,7 @@ export class LanguageRegistry {
   }
 
   private async probePython3(): Promise<ToolchainStatus> {
-    const tools: ToolchainToolCheck[] = [];
-    let foundPython2: { path: string; version: string } | undefined;
-
-    for (const candidate of ['python3', 'python'] as const) {
-      const probe = await this.probeTool(candidate, ['--version']);
-      if (!probe.found) {
-        continue;
-      }
-
-      const major = parsePythonMajorVersion(probe.version);
-      const isPython3 = probe.ok && major === 3;
-      tools.push({
-        name: candidate,
-        ok: isPython3,
-        path: probe.path,
-        version: probe.version,
-      });
-
-      if (isPython3) {
-        return {
-          languageId: 'python3',
-          available: true,
-          runtimePath: probe.path,
-          version: probe.version,
-          missingTools: [],
-          tools,
-        };
-      }
-
-      if (major !== null && major < 3 && probe.path && probe.version) {
-        foundPython2 = { path: probe.path, version: probe.version };
-      }
-    }
-
-    if (tools.length === 0) {
-      tools.push({ name: 'python3', ok: false });
-    }
-
-    const notes = foundPython2
-      ? `Found ${foundPython2.version} at ${foundPython2.path}, but Python 3 is required`
-      : undefined;
-
-    return {
-      languageId: 'python3',
-      available: false,
-      missingTools: ['python3'],
-      tools,
-      notes,
-    };
+    return detectPythonRuntime(this.probeDeps);
   }
 
   private async probeTypeScript(): Promise<ToolchainStatus> {
@@ -479,5 +420,6 @@ export class LanguageRegistry {
 export function createDefaultLanguageRegistry(probeDeps?: ToolchainProbeDeps): LanguageRegistry {
   const registry = new LanguageRegistry(probeDeps);
   registry.registerAdapter(new JavaLanguageAdapter(probeDeps));
+  registry.registerAdapter(new PythonLanguageAdapter(probeDeps));
   return registry;
 }

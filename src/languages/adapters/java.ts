@@ -1,6 +1,6 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { ProblemSignature } from '../../config/schema.js';
+import type { ProblemSignature, TestCaseInput } from '../../config/schema.js';
 import { LeetxError } from '../../core/errors.js';
 import {
   resolveExecutable,
@@ -34,6 +34,7 @@ import {
   type JavaSupportedType,
   type ValidatedJavaSignature,
 } from './java-harness.js';
+import { validateSignatureLongPrecision } from './shared.js';
 
 export {
   formatSupportedJavaTypes,
@@ -159,27 +160,6 @@ export function validateJavaSource(sourceCode: string): void {
   }
 }
 
-function assertSafeLongNumber(value: unknown, context: string): void {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
-    throw new LeetxError(
-      'UNSAFE_LONG_INTEGER',
-      `${context} has value "${String(value)}" which is not a safe integer within ±${Number.MAX_SAFE_INTEGER} (2^53 - 1).`,
-    );
-  }
-}
-
-function assertSafeLongArray(value: unknown, context: string): void {
-  if (value === null) {
-    return;
-  }
-  if (!Array.isArray(value)) {
-    throw new LeetxError('UNSAFE_LONG_INTEGER', `${context} expected an array for long[].`);
-  }
-  value.forEach((item, idx) => {
-    assertSafeLongNumber(item, `${context}[${idx}]`);
-  });
-}
-
 export function validateJavaLongPrecision(
   signature: ProblemSignature,
   caseId: string,
@@ -187,26 +167,7 @@ export function validateJavaLongPrecision(
   expected: unknown,
 ): void {
   const validated = validateJavaSignature(signature);
-
-  validated.params.forEach((param, index) => {
-    if (param.type === 'long') {
-      assertSafeLongNumber(
-        args[index],
-        `Test case "${caseId}" parameter "${param.name}" (long)`,
-      );
-    } else if (param.type === 'long[]') {
-      assertSafeLongArray(
-        args[index],
-        `Test case "${caseId}" parameter "${param.name}" (long[])`,
-      );
-    }
-  });
-
-  if (validated.effectiveReturnType === 'long') {
-    assertSafeLongNumber(expected, `Test case "${caseId}" expected return value (long)`);
-  } else if (validated.effectiveReturnType === 'long[]') {
-    assertSafeLongArray(expected, `Test case "${caseId}" expected value (long[])`);
-  }
+  validateSignatureLongPrecision(validated, caseId, args, expected);
 }
 
 export function classifyJavacErrorOrigin(
@@ -290,6 +251,47 @@ export class JavaLanguageAdapter implements LanguageAdapter {
 
   generateStarter(signature?: ProblemSignature): string {
     return renderJavaStarterCode(signature).code;
+  }
+
+  validateBeforeExecution(options: {
+    readonly signature: ProblemSignature;
+    readonly sourceCode: string;
+    readonly cases: readonly TestCaseInput[];
+  }): void {
+    const validated = validateJavaSignature(options.signature);
+    validateJavaSource(options.sourceCode);
+    for (const testCase of options.cases) {
+      validateSignatureLongPrecision(validated, testCase.id, testCase.args, testCase.expected);
+    }
+  }
+
+  async buildExecutionCommand(options: {
+    readonly runtimeStatus: ToolchainStatus;
+    readonly buildDir: string;
+    readonly harnessEntryFile: string;
+    readonly nonce: string;
+    readonly caseFilePath: string;
+  }): Promise<{ readonly command: string; readonly args: readonly string[] }> {
+    const javaBin =
+      options.runtimeStatus.runtimePath ?? (await this.probeDeps.resolveExecutable('java'));
+    if (!javaBin) {
+      throw new LeetxError('TOOLCHAIN_MISSING', 'java runtime executable not found on PATH.');
+    }
+    return {
+      command: javaBin,
+      args: [
+        ...JAVA_JVM_FLAGS,
+        '-cp',
+        options.buildDir,
+        JAVA_HARNESS_CLASS_NAME,
+        options.nonce,
+        options.caseFilePath,
+      ],
+    };
+  }
+
+  classifyHarnessFailure(stderr: string, userEntryFileName: string): 'internal' | 'user' {
+    return classifyJavacErrorOrigin(stderr, userEntryFileName) === 'internal' ? 'internal' : 'user';
   }
 
   async generateHarness(request: HarnessRequest): Promise<GeneratedHarness> {

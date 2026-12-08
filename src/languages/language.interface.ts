@@ -1,4 +1,4 @@
-import type { MethodParameter, ProblemSignature } from '../config/schema.js';
+import type { MethodParameter, ProblemSignature, TestCaseInput } from '../config/schema.js';
 
 export type { MethodParameter, ProblemSignature };
 
@@ -90,9 +90,22 @@ export interface LanguageAdapter {
 
   detectRuntime(): Promise<ToolchainStatus>;
   generateStarter(signature?: ProblemSignature): string;
+  validateBeforeExecution?(options: {
+    readonly signature: ProblemSignature;
+    readonly sourceCode: string;
+    readonly cases: readonly TestCaseInput[];
+  }): void;
   generateHarness(request: HarnessRequest): Promise<GeneratedHarness>;
   compile?(sourceFiles: readonly string[], outDir: string): Promise<CompileResult>;
+  buildExecutionCommand?(options: {
+    readonly runtimeStatus: ToolchainStatus;
+    readonly buildDir: string;
+    readonly harnessEntryFile: string;
+    readonly nonce: string;
+    readonly caseFilePath: string;
+  }): Promise<{ readonly command: string; readonly args: readonly string[] }>;
   execute(request: ExecuteRequest): Promise<ExecuteResult>;
   format?(filePath: string): Promise<void>;
+  classifyHarnessFailure?(stderr: string, userEntryFileName: string): 'internal' | 'user';
   classifyError(stderr: string, exitCode: number | null): 'compile' | 'runtime' | 'timeout' | 'unknown';
 }

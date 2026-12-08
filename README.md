@@ -2,7 +2,7 @@
 
 Standalone, extensible, multi-language LeetCode practice management CLI.
 
-> **Current Status:** Phase 3a: Java runner — local Java test execution (`leetx test run`) with `LeetxHarness`, signature-driven type validation, comparison modes, hardened process-group timeouts, temp-dir isolation, and unified `LanguageRegistry`/`doctor`.
+> **Current Status:** Phase 3b: Java + Python runners — local Java (`LeetxHarness`) and Python 3 (`python3 -I -B`, >= 3.8) test execution (`leetx test run`), signature-driven starters and type validation, comparison modes, hardened process-group timeouts, temp-dir isolation, and unified `LanguageRegistry`/`doctor`.
 
 ## Implemented Commands
 
@@ -34,8 +34,8 @@ leetx test run [id] [-a <approach>] [-l <language>] [--all-approaches] [--all-la
 - **No multi-file OS transactions:** Operations updating multiple JSON/source files include JavaScript-level rollback on thrown errors, but an uncatchable `SIGKILL` or power loss mid-operation can still leave metadata out of sync.
 - **No file locking:** Concurrent LeetX processes writing `.leetx/state.json` or `tests/examples.json` are not coordinated with advisory file locks.
 - **`leetx doctor` writes `lastDoctorRunAt`:** Running `doctor` on an initialized workspace updates `lastDoctorRunAt` and `updatedAt` in `.leetx/state.json`.
-- **Java runner whitelist gaps:** Local execution is implemented for Java function-style problems only, supporting scalars (`int`, `long`, `double`, `boolean`, `char`, `String`), 1D/2D arrays (`int[]`, `long[]`, `double[]`, `boolean[]`, `char[]`, `String[]`, `int[][]`, `String[][]`, `char[][]`), lists (`List<Integer>`, `List<String>`, `List<List<Integer>>`, `List<List<String>>`), `ListNode`, `TreeNode`, and in-place `void` methods (`--mutates`). Unsupported types (`Map`, `Set`, `Node` with random/graph pointers, arbitrary generic nesting) and `design` problems fail upfront.
-- **No other language runners or remote LeetCode submission yet:** Python, C++, C, JavaScript, TypeScript, C#, Go local execution and LeetCode API submission are not implemented yet.
+- **Java & Python runner whitelist gaps:** Local execution is implemented for Java and Python 3 (>= 3.8, isolated mode `-I -B`) function-style problems only, supporting scalars (`int`, `long`, `double`, `boolean`, `char`, `String`), 1D/2D arrays (`int[]`, `long[]`, `double[]`, `boolean[]`, `char[]`, `String[]`, `int[][]`, `String[][]`, `char[][]`), lists (`List<Integer>`, `List<String>`, `List<List<Integer>>`, `List<List<String>>`), `ListNode`, `TreeNode`, and in-place `void` methods (`--mutates`). Unsupported types (`Map`, `Set`, `Node` with random/graph pointers, arbitrary generic nesting) and `design` problems fail upfront.
+- **No other language runners or remote LeetCode submission yet:** C++, C, JavaScript, TypeScript, C#, Go local execution and LeetCode API submission are not implemented yet.
 
 ## Development
 

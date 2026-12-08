@@ -80,7 +80,7 @@ describe('signature-aware starter generation', () => {
     expect(sigJava.code).toContain('import java.util.*;');
     expect(sigJava.code).toContain('public int[] findPairs(List<Integer> nums, int target)');
 
-    // 3. Python signature starter includes parameter names
+    // 3. Signature-aware Python starter includes type hints and typing import
     const sigPy = renderStarterTemplateWithInfo(pyDesc, {
       problemId: 1,
       problemTitle: 'Two Sum',
@@ -96,7 +96,41 @@ describe('signature-aware starter generation', () => {
         returnType: 'int[]',
       },
     });
-    expect(sigPy.code).toContain('def twoSum(self, nums, target):');
+    expect(sigPy.fallbackNote).toBeUndefined();
+    expect(sigPy.code).toContain('from typing import List, Optional');
+    expect(sigPy.code).toContain('def twoSum(self, nums: List[int], target: int) -> List[int]:');
+
+    const voidPy = renderStarterTemplateWithInfo(pyDesc, {
+      problemId: 344,
+      problemTitle: 'Reverse String',
+      approachName: 'two-pointers',
+      signature: {
+        kind: 'function',
+        className: 'Solution',
+        methodName: 'reverseString',
+        params: [{ name: 's', type: 'char[]' }],
+        returnType: 'void',
+        mutates: 's',
+      },
+    });
+    expect(voidPy.fallbackNote).toBeUndefined();
+    expect(voidPy.code).toContain('def reverseString(self, s: List[str]) -> None:');
+    expect(voidPy.code).toContain('# TODO: Modify input in-place');
+
+    const fallbackPy = renderStarterTemplateWithInfo(pyDesc, {
+      problemId: 2,
+      problemTitle: 'Clone Graph',
+      approachName: 'dfs',
+      signature: {
+        kind: 'function',
+        className: 'Solution',
+        methodName: 'cloneMap',
+        params: [{ name: 'graph', type: 'Map<String,Integer>' }],
+        returnType: 'Map<String,Integer>',
+      },
+    });
+    expect(fallbackPy.code).toContain('def cloneMap(self, graph):');
+    expect(fallbackPy.fallbackNote).toContain('Map<String,Integer>');
 
     // 4. Unsupported Java type (e.g. Map<String,Integer>) falls back cleanly with a note
     const fallbackJava = renderStarterTemplateWithInfo(javaDesc, {
@@ -221,7 +255,52 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
     };
   }
 
-  it('runs --all-approaches matrix with mixed pass/fail/skipped without treating skipped as failure', async () => {
+  function createFakePythonAdapter(): LanguageAdapter {
+    return {
+      id: 'python3',
+      displayName: 'Python 3',
+      fileExtension: '.py',
+      defaultEntryFile: 'solution.py',
+      leetcodeSlug: 'python3',
+      capabilities: {
+        compiled: false,
+        localExecution: true,
+        leetcodeSubmission: false,
+        formatter: false,
+      },
+      detectRuntime: async () => ({
+        languageId: 'python3',
+        available: true,
+        runtimePath: process.execPath,
+        version: 'Python 3.12.0',
+        missingTools: [],
+      }),
+      generateStarter: () => 'class Solution:\n    pass\n',
+      generateHarness: async ({ workDir }) => {
+        const entryFile = path.join(workDir, 'leetx_harness.py');
+        await writeFile(entryFile, '# fake', 'utf8');
+        return { entryFile, extraFiles: [] };
+      },
+      buildExecutionCommand: async ({ harnessEntryFile, nonce, caseFilePath }) => ({
+        command: process.execPath,
+        args: ['-I', '-B', harnessEntryFile, nonce, caseFilePath],
+      }),
+      execute: async () => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        outputLimitExceeded: false,
+        stdout: '',
+        stderr: '',
+        durationMs: 1,
+      }),
+      classifyError: () => 'unknown',
+    };
+  }
+
+  it('runs --all-approaches matrix and executes java & python3 while skipping unverified languages', async () => {
     const { storage, problems, approaches, submissions, tests } = await makeWorkspace();
     await tests.setProblemSignature({
       problemIdentifier: 1,
@@ -250,14 +329,20 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
       spaceComplexity: 'O(n)',
       activate: true,
     });
-    await approaches.addApproach({
+    const hashPy = await approaches.addApproach({
       problemIdentifier: 1,
       name: 'hashmap',
       language: 'python3',
     });
+    await approaches.addApproach({
+      problemIdentifier: 1,
+      name: 'hashmap',
+      language: 'cpp',
+    });
 
     await writeFile(brute.solutionFilePath, 'class Solution { /* FAIL_MARKER */ }\n', 'utf8');
     await writeFile(hashJava.solutionFilePath, 'class Solution { /* PASS_MARKER */ }\n', 'utf8');
+    await writeFile(hashPy.solutionFilePath, '# PASS_MARKER\nclass Solution:\n    pass\n', 'utf8');
 
     const registry = new LanguageRegistry({
       resolveExecutable: async () => process.execPath,
@@ -275,11 +360,17 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
       }),
     });
     registry.registerAdapter(createFakeJavaAdapter());
+    registry.registerAdapter(createFakePythonAdapter());
 
-    // Custom ExecutionEngine whose ws.exec returns a fake RESULT record based on copied Solution.java content
+    // Custom ExecutionEngine whose ws.exec returns a fake RESULT record based on copied solution content
     const fakeEngine = {
       runInTempWorkspace: async (
-        options: { sourceFilePath: string; keepTempOnFailure?: boolean; onWarning?: (m: string) => void },
+        options: {
+          sourceFilePath: string;
+          entryFileName?: string;
+          keepTempOnFailure?: boolean;
+          onWarning?: (m: string) => void;
+        },
         callback: (ws: {
           tempDir: string;
           srcDir: string;
@@ -313,7 +404,10 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
         await mkdir(srcDir, { recursive: true });
         await mkdir(buildDir, { recursive: true });
         await mkdir(workDir, { recursive: true });
-        const copiedSolutionPath = path.join(srcDir, 'Solution.java');
+        const copiedSolutionPath = path.join(
+          srcDir,
+          options.entryFileName ?? path.basename(options.sourceFilePath),
+        );
         await copyFile(options.sourceFilePath, copiedSolutionPath);
         const solText = await readFile(copiedSolutionPath, 'utf8');
 
@@ -361,7 +455,7 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
       engine: fakeEngine,
     });
 
-    // 1. All approaches matrix: brute-force/java fails, hashmap/java passes, hashmap/python3 skipped
+    // 1. All approaches matrix: brute-force/java fails, hashmap/java + hashmap/python3 pass, hashmap/cpp skipped
     const matrix = await runner.runMatrix({
       problemIdentifier: 1,
       allApproaches: true,
@@ -369,14 +463,15 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
     });
 
     expect(matrix.hasFailures).toBe(true);
-    expect(matrix.entries).toHaveLength(3);
+    expect(matrix.entries).toHaveLength(4);
     expect(matrix.entries.find((e) => e.approachName === 'brute-force')?.status).toBe('failing');
     expect(matrix.entries.find((e) => e.approachName === 'hashmap' && e.languageId === 'java')?.status).toBe('passing');
-    const pyEntry = matrix.entries.find((e) => e.languageId === 'python3');
-    expect(pyEntry?.status).toBe('skipped');
-    expect(pyEntry?.reason).toBe('skipped: no runner');
+    expect(matrix.entries.find((e) => e.approachName === 'hashmap' && e.languageId === 'python3')?.status).toBe('passing');
+    const cppEntry = matrix.entries.find((e) => e.languageId === 'cpp');
+    expect(cppEntry?.status).toBe('skipped');
+    expect(cppEntry?.reason).toBe('skipped: no runner');
 
-    // 2. Single approach (--all-langs) where java passes and python3 is skipped -> hasFailures must be false!
+    // 2. Single approach (--all-langs) where java & python3 pass and cpp is skipped -> hasFailures must be false!
     const hashOnlyMatrix = await runner.runMatrix({
       problemIdentifier: 1,
       approachName: 'hashmap',
@@ -385,8 +480,9 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
     });
     expect(hashOnlyMatrix.hasFailures).toBe(false);
     expect(hashOnlyMatrix.entries.map((e) => `${e.languageId}:${e.status}`)).toEqual([
+      'cpp:skipped',
       'java:passing',
-      'python3:skipped',
+      'python3:passing',
     ]);
 
     // 3. Promote hashmap/java and verify read-only compareApproaches output
