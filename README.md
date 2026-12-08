@@ -188,3 +188,7 @@ npm run typecheck
 npm run build
 npm test
 ```
+
+## License
+
+[MIT](LICENSE)
