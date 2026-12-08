@@ -13,7 +13,7 @@ import {
   type SubmissionManifestEntry,
 } from '../config/schema.js';
 import {
-  renderStarterTemplate,
+  renderStarterTemplateWithInfo,
   resolveLanguageDescriptor,
   type LanguageDescriptor,
 } from '../languages/catalog.js';
@@ -52,6 +52,7 @@ export interface AddApproachResult {
   readonly solutionFilePath: string;
   readonly approach: ApproachMetadata;
   readonly problem: ProblemMetadata;
+  readonly starterNote?: string | undefined;
 }
 
 export interface RemoveApproachResult {
@@ -75,6 +76,48 @@ export interface ResolvedSolutionFile {
   readonly language: LanguageDescriptor;
   readonly filePath: string;
   readonly created: boolean;
+  readonly starterNote?: string | undefined;
+}
+
+export interface CompareLanguageSummary {
+  readonly languageId: string;
+  readonly entryFile: string;
+  readonly status: 'stub' | 'wip' | 'passing' | 'submitted';
+  readonly isSubmitted: boolean;
+  readonly isStaleSubmission: boolean;
+  readonly lastTestedAt?: string | undefined;
+  readonly lastRunSummary?: {
+    readonly passed: number;
+    readonly total: number;
+    readonly maxDurationMs: number;
+  } | undefined;
+}
+
+export interface CompareApproachRow {
+  readonly name: string;
+  readonly displayName: string;
+  readonly isActive: boolean;
+  readonly pattern?: string | undefined;
+  readonly complexity?: {
+    readonly time: string;
+    readonly space: string;
+    readonly notes?: string | undefined;
+  } | undefined;
+  readonly isSubmissionCandidate: boolean;
+  readonly mistakesCount: number;
+  readonly languages: readonly CompareLanguageSummary[];
+}
+
+export interface CompareApproachesReport {
+  readonly problem: {
+    readonly id: number;
+    readonly frontendId: string;
+    readonly title: string;
+    readonly difficulty: string;
+    readonly status: string;
+    readonly activeApproach: string | null;
+  };
+  readonly approaches: readonly CompareApproachRow[];
 }
 
 export class ApproachManager {
@@ -122,7 +165,7 @@ export class ApproachManager {
       }
 
       await ensureDir(langDir);
-      const starter = renderStarterTemplate(descriptor, {
+      const starter = renderStarterTemplateWithInfo(descriptor, {
         problemId: problem.id,
         problemTitle: problem.title,
         approachName: normalizedName,
@@ -130,7 +173,7 @@ export class ApproachManager {
         signature: problem.signature,
       });
 
-      const wrote = await createFileExclusive(solutionFilePath, starter);
+      const wrote = await createFileExclusive(solutionFilePath, starter.code);
       if (!wrote) {
         throw new ConflictError(
           `Refusing to overwrite existing solution file "${solutionFilePath}".`,
@@ -192,11 +235,12 @@ export class ApproachManager {
         solutionFilePath,
         approach: updatedApproach,
         problem: updatedProblem,
+        starterNote: starter.fallbackNote,
       };
     }
 
     await ensureDir(langDir);
-    const starter = renderStarterTemplate(descriptor, {
+    const starter = renderStarterTemplateWithInfo(descriptor, {
       problemId: problem.id,
       problemTitle: problem.title,
       approachName: normalizedName,
@@ -204,7 +248,7 @@ export class ApproachManager {
       signature: problem.signature,
     });
 
-    const wrote = await createFileExclusive(solutionFilePath, starter);
+    const wrote = await createFileExclusive(solutionFilePath, starter.code);
     if (!wrote) {
       throw new ConflictError(
         `Refusing to overwrite existing solution file "${solutionFilePath}".`,
@@ -282,6 +326,7 @@ export class ApproachManager {
       solutionFilePath,
       approach,
       problem: updatedProblem,
+      starterNote: starter.fallbackNote,
     };
   }
 
@@ -500,6 +545,7 @@ export class ApproachManager {
     const filePath = path.join(langDir, entryFile);
 
     let created = false;
+    let starterNote: string | undefined;
     const now = new Date().toISOString();
 
     if (!existingLangState || !(await pathExists(filePath))) {
@@ -510,14 +556,15 @@ export class ApproachManager {
       }
 
       await ensureDir(langDir);
-      const starter = renderStarterTemplate(descriptor, {
+      const starter = renderStarterTemplateWithInfo(descriptor, {
         problemId: problem.id,
         problemTitle: problem.title,
         approachName,
         starterSnippet: problem.starterSnippets[descriptor.id],
         signature: problem.signature,
       });
-      created = await createFileExclusive(filePath, starter);
+      starterNote = starter.fallbackNote;
+      created = await createFileExclusive(filePath, starter.code);
 
       if (!existingLangState) {
         const updatedApproach = ApproachMetadataSchema.parse({
@@ -552,6 +599,70 @@ export class ApproachManager {
       language: descriptor,
       filePath,
       created,
+      starterNote,
+    };
+  }
+
+  /**
+   * Produces a read-only side-by-side comparison of approaches for a problem.
+   */
+  async compareApproaches(
+    problemIdentifier?: number | string,
+    filterNames?: readonly string[],
+  ): Promise<CompareApproachesReport> {
+    const config = await this.storage.readConfig();
+    const { problemDir, metadata: problem } = await this.problemManager.resolveProblemOrActive(
+      problemIdentifier,
+    );
+    const subdirs = resolveProblemSubdirs(problemDir, config.directories);
+    const allApproaches = await this.storage.listApproaches(subdirs.approachesDir);
+    const manifest = await this.storage.readSubmissionManifest(subdirs.submissionsDir);
+
+    const normalizedFilter = filterNames?.map((name) => validateApproachName(name));
+    const selected = normalizedFilter
+      ? allApproaches.filter((a) => normalizedFilter.includes(a.metadata.name))
+      : allApproaches;
+
+    const rows: CompareApproachRow[] = selected.map(({ metadata }) => {
+      const languages: CompareLanguageSummary[] = Object.entries(metadata.languages)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([languageId, langState]) => {
+          const manifestEntry = manifest.entries[languageId];
+          const ownsSubmission =
+            manifestEntry !== undefined && manifestEntry.approachName === metadata.name;
+          return {
+            languageId,
+            entryFile: langState.entryFile,
+            status: langState.status,
+            isSubmitted: ownsSubmission && !manifestEntry.stale,
+            isStaleSubmission: ownsSubmission && Boolean(manifestEntry.stale),
+            lastTestedAt: langState.lastTestedAt,
+            lastRunSummary: langState.lastRunSummary,
+          };
+        });
+
+      return {
+        name: metadata.name,
+        displayName: metadata.displayName,
+        isActive: problem.activeApproach === metadata.name,
+        pattern: metadata.pattern,
+        complexity: metadata.complexity,
+        isSubmissionCandidate: metadata.isSubmissionCandidate,
+        mistakesCount: metadata.mistakes.length,
+        languages,
+      };
+    });
+
+    return {
+      problem: {
+        id: problem.id,
+        frontendId: problem.frontendId,
+        title: problem.title,
+        difficulty: problem.difficulty,
+        status: problem.status,
+        activeApproach: problem.activeApproach,
+      },
+      approaches: rows,
     };
   }
 

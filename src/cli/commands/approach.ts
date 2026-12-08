@@ -80,6 +80,9 @@ export function registerApproachCommand(program: Command): void {
           }
           console.log(`  Approach dir:  ${result.approachDir}`);
           console.log(`  Solution file: ${result.solutionFilePath}`);
+          if (result.starterNote) {
+            console.log(chalk.yellow(`  Note: ${result.starterNote}`));
+          }
           return;
         }
 

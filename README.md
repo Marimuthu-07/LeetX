@@ -20,11 +20,12 @@ leetx approach <id> remove --name <name> [--yes]
 leetx note [id] [--append <text>] [--show] [--edit]
 leetx edit [id] [--approach <name>] [--lang <language>] [--create] [--print-path]
 leetx promote <id> [--approach <name>] [--lang <language>] [--force] [--yes]
+leetx compare [id] [--approaches <a,b>] [--json]
 leetx signature set [id] --method <name> --params "<name:type,...>" --returns <type> [--yes]
 leetx test add [id] --args <json-array> --expected <json> [--name <name>] [--suite examples|custom] [--mode exact|unordered_array|float_tolerance]
 leetx test list [id] [--suite examples|custom|all] [--json]
 leetx test remove [id] --case <id> [--suite examples|custom] [--yes]
-leetx test run [id] [-a <approach>] [-l <language>] [--suite examples|custom|all] [--keep-temp] [--json]
+leetx test run [id] [-a <approach>] [-l <language>] [--all-approaches] [--all-langs] [--suite examples|custom|all] [--keep-temp] [--json]
 ```
 
 ## Known Limitations

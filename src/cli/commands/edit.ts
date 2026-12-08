@@ -47,6 +47,9 @@ export function registerEditCommand(program: Command): void {
         ),
       );
       console.log(`  File: ${resolved.filePath}`);
+      if (resolved.starterNote) {
+        console.log(chalk.yellow(`  Note: ${resolved.starterNote}`));
+      }
 
       const config = await ctx.workspaceManager.getConfig();
       const editorCmd = resolveConfiguredEditor(config);

@@ -28,6 +28,8 @@ export interface TestRemoveOptions {
 export interface TestRunCommandOptions {
   approach?: string;
   lang?: string;
+  allApproaches?: boolean;
+  allLangs?: boolean;
   suite?: string;
   keepTemp?: boolean;
   json?: boolean;
@@ -191,6 +193,8 @@ export function registerTestCommand(program: Command): void {
     .description('Compile and execute test cases for an approach and language locally')
     .option('-a, --approach <name>', 'Approach name (defaults to active approach)')
     .option('-l, --lang <language>', 'Language ID (defaults to active/default language)')
+    .option('--all-approaches', 'Run tests across all approaches for this problem')
+    .option('--all-langs', 'Run tests across all verified languages for the target approach(es)')
     .option('-s, --suite <suite>', 'Test suite to run (examples, custom, or all)', 'all')
     .option('--keep-temp', 'Preserve temporary execution directory when tests or compile fail')
     .option('--json', 'Output raw JSON results')
@@ -198,11 +202,77 @@ export function registerTestCommand(program: Command): void {
       const globalOpts = cmd.optsWithGlobals<{ workspace?: string }>();
       const ctx = createCliContext(globalOpts.workspace);
 
+      if (options.approach && options.allApproaches) {
+        throw new ConfigValidationError('Cannot specify both --approach and --all-approaches.');
+      }
+      if (options.lang && options.allLangs) {
+        throw new ConfigValidationError('Cannot specify both --lang and --all-langs.');
+      }
+
       const suiteOpt = options.suite ?? 'all';
       if (suiteOpt !== 'all' && suiteOpt !== 'examples' && suiteOpt !== 'custom') {
         throw new ConfigValidationError(
           `Invalid suite "${suiteOpt}". Expected "examples", "custom", or "all".`,
         );
+      }
+
+      if (options.allApproaches || options.allLangs) {
+        const matrix = await ctx.testRunner.runMatrix({
+          problemIdentifier: id,
+          approachName: options.approach,
+          language: options.lang,
+          allApproaches: Boolean(options.allApproaches),
+          allLangs: Boolean(options.allLangs),
+          suiteKind: suiteOpt,
+          keepTempOnFailure: Boolean(options.keepTemp),
+          onWarning: (msg) => {
+            console.error(chalk.yellow(msg));
+          },
+        });
+
+        if (options.json) {
+          console.log(JSON.stringify(matrix, null, 2));
+          if (matrix.hasFailures) {
+            process.exitCode = 1;
+          }
+          return;
+        }
+
+        console.log(
+          chalk.bold(`Test Matrix: #${matrix.problemId} (suite: ${matrix.suiteKind})`),
+        );
+        const header = [
+          'Approach'.padEnd(20),
+          'Language'.padEnd(12),
+          'Result'.padEnd(10),
+          'Duration'.padEnd(10),
+          'Status',
+        ].join('  ');
+        console.log(`  ${chalk.dim(header)}`);
+
+        for (const entry of matrix.entries) {
+          const resultCol =
+            entry.status === 'skipped'
+              ? '-'.padEnd(10)
+              : `${entry.passedCount}/${entry.totalCount}`.padEnd(10);
+          const durationCol =
+            entry.status === 'skipped' ? '-'.padEnd(10) : `${entry.durationMs}ms`.padEnd(10);
+          const statusLabel =
+            entry.status === 'passing'
+              ? chalk.green('passing')
+              : entry.status === 'skipped'
+                ? chalk.yellow(entry.reason ?? 'skipped: no runner')
+                : chalk.red(entry.reason ? `${entry.status}: ${entry.reason}` : entry.status);
+
+          console.log(
+            `  ${entry.approachName.padEnd(20)}  ${entry.languageId.padEnd(12)}  ${resultCol}  ${durationCol}  ${statusLabel}`,
+          );
+        }
+
+        if (matrix.hasFailures) {
+          process.exitCode = 1;
+        }
+        return;
       }
 
       const result = await ctx.testRunner.runTests({

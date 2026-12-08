@@ -5,6 +5,7 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { LeetxError } from '../core/errors.js';
 import { registerApproachCommand } from './commands/approach.js';
+import { registerCompareCommand } from './commands/compare.js';
 import { registerConfigCommand } from './commands/config.js';
 import { registerDoctorCommand } from './commands/doctor.js';
 import { registerEditCommand } from './commands/edit.js';
@@ -41,6 +42,7 @@ export function createProgram(): Command {
   registerNoteCommand(program);
   registerEditCommand(program);
   registerPromoteCommand(program);
+  registerCompareCommand(program);
   registerTestCommand(program);
   registerSignatureCommand(program);
 

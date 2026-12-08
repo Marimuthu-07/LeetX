@@ -431,6 +431,7 @@ describe('Java runner end-to-end (real javac + java)', () => {
     });
     expect(missingMethodRes.results[0]?.errorKind).toBe('runtime');
     expect(missingMethodRes.results[0]?.errorMessage).toContain('Solution.avg(double) not found');
+    expect(missingMethodRes.results[0]?.errorMessage).toContain('Hint: Implement Solution.avg(double x) -> double');
 
     // 7. Infinite loop timeout (with keepTempOnFailure preserving dir cleanly)
     await writeFile(

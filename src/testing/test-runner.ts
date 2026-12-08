@@ -7,7 +7,12 @@ import {
   type TestCaseInput,
 } from '../config/schema.js';
 import type { ApproachManager } from '../core/approach-manager.js';
-import { LeetxError } from '../core/errors.js';
+import {
+  ApproachNotFoundError,
+  ConflictError,
+  LeetxError,
+  UnsupportedLanguageError,
+} from '../core/errors.js';
 import type { ProblemManager } from '../core/problem-manager.js';
 import type { TestCaseManager } from '../core/test-case-manager.js';
 import {
@@ -18,9 +23,10 @@ import {
   validateJavaSignature,
   validateJavaSource,
 } from '../languages/adapters/java.js';
+import { resolveLanguageDescriptor } from '../languages/catalog.js';
 import type { LanguageRegistry } from '../languages/registry.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
-import { resolveProblemSubdirs } from '../utils/paths.js';
+import { resolveProblemSubdirs, validateApproachName } from '../utils/paths.js';
 import { resolveExecutable } from '../utils/process.js';
 import { compareValues, normalizeHarnessValue } from './comparator.js';
 import { ExecutionEngine } from './engine.js';
@@ -39,6 +45,38 @@ export interface RunTestsRequest {
   readonly timeoutMs?: number | undefined;
   readonly keepTempOnFailure?: boolean | undefined;
   readonly onWarning?: ((message: string) => void) | undefined;
+}
+
+export interface RunMatrixRequest {
+  readonly problemIdentifier?: number | string | undefined;
+  readonly approachName?: string | undefined;
+  readonly language?: string | undefined;
+  readonly allApproaches?: boolean | undefined;
+  readonly allLangs?: boolean | undefined;
+  readonly suiteKind?: 'examples' | 'custom' | 'all' | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly keepTempOnFailure?: boolean | undefined;
+  readonly onWarning?: ((message: string) => void) | undefined;
+}
+
+export type MatrixEntryStatus = 'passing' | 'failing' | 'error' | 'skipped';
+
+export interface TestMatrixEntry {
+  readonly approachName: string;
+  readonly languageId: string;
+  readonly status: MatrixEntryStatus;
+  readonly passedCount: number;
+  readonly totalCount: number;
+  readonly durationMs: number;
+  readonly reason?: string | undefined;
+  readonly suiteResult?: TestSuiteResult | undefined;
+}
+
+export interface TestMatrixResult {
+  readonly problemId: number;
+  readonly suiteKind: 'examples' | 'custom' | 'all';
+  readonly entries: readonly TestMatrixEntry[];
+  readonly hasFailures: boolean;
 }
 
 interface HarnessResultPayload {
@@ -307,6 +345,10 @@ export class LeetxTestRunner implements TestRunner {
               : proc.durationMs;
 
           if (!parsedResult.ok) {
+            const rawErrMsg = parsedResult.errorMessage ?? 'Runtime error';
+            const missingMethodHint = rawErrMsg.includes('not found')
+              ? ` Hint: Implement ${signature.className ?? 'Solution'}.${signature.methodName}(${signature.params.map((p) => `${p.type} ${p.name}`).join(', ')}) -> ${signature.returnType} in ${entryFileName}.`
+              : '';
             caseResults.push({
               caseId: testCase.id,
               name: testCase.name,
@@ -316,7 +358,7 @@ export class LeetxTestRunner implements TestRunner {
               stderr: proc.stderr,
               durationMs: caseDurationMs,
               errorKind: parsedResult.errorKind ?? 'runtime',
-              errorMessage: parsedResult.errorMessage ?? 'Runtime error',
+              errorMessage: `${rawErrMsg}${missingMethodHint}`,
             });
             continue;
           }
@@ -417,5 +459,164 @@ export class LeetxTestRunner implements TestRunner {
     await this.storage.writeApproach(approachDir, updatedApproach);
 
     return finalResult;
+  }
+
+  async runMatrix(request: RunMatrixRequest): Promise<TestMatrixResult> {
+    const config = await this.storage.readConfig();
+    const state = await this.storage.readState();
+    const { problemDir, metadata: problem } = await this.problemManager.resolveProblemOrActive(
+      request.problemIdentifier,
+    );
+
+    if (!problem.signature) {
+      throw new LeetxError(
+        'MISSING_SIGNATURE',
+        `Problem #${problem.id} has no signature configured. Run "leetx signature set ${problem.id} --method <name> --params <params> --returns <type>" first.`,
+      );
+    }
+
+    const suiteKind = request.suiteKind ?? 'all';
+    const loaded = await this.testCaseManager.listTestCases(problem.id, suiteKind);
+    const cases: readonly TestCaseInput[] = [...loaded.examples, ...loaded.custom];
+    if (cases.length === 0) {
+      throw new LeetxError(
+        'NO_TEST_CASES',
+        `No test cases found in suite "${suiteKind}" for problem #${problem.id}. Add one with "leetx test add ${problem.id} ...".`,
+      );
+    }
+
+    const subdirs = resolveProblemSubdirs(problemDir, config.directories);
+    const allApproaches = await this.storage.listApproaches(subdirs.approachesDir);
+    if (allApproaches.length === 0) {
+      throw new ConflictError(
+        `Problem #${problem.id} has no approaches. Run "leetx approach ${problem.id} add --name <name>" first.`,
+      );
+    }
+
+    const targetApproaches = request.allApproaches
+      ? allApproaches
+      : (() => {
+          const requested =
+            request.approachName ??
+            problem.activeApproach ??
+            (state.activeProblemId === problem.id ? state.activeApproach : null);
+          if (!requested) {
+            throw new ConflictError(
+              `No approach specified and problem #${problem.id} has no active approach.`,
+            );
+          }
+          const validated = validateApproachName(requested);
+          const match = allApproaches.find((a) => a.metadata.name === validated);
+          if (!match) {
+            throw new ApproachNotFoundError(problem.id, validated);
+          }
+          return [match];
+        })();
+
+    let explicitLangId: string | undefined;
+    if (request.language) {
+      const descriptor = resolveLanguageDescriptor(request.language);
+      if (!descriptor) {
+        throw new UnsupportedLanguageError(request.language);
+      }
+      explicitLangId = descriptor.id;
+    }
+
+    const entries: TestMatrixEntry[] = [];
+
+    for (const { metadata: approach } of targetApproaches) {
+      const registeredLangs = Object.keys(approach.languages).sort();
+      const targetLangs: readonly string[] =
+        request.allLangs || (request.allApproaches && !explicitLangId)
+          ? registeredLangs
+          : explicitLangId
+            ? [explicitLangId]
+            : [state.activeLanguage ?? config.defaultLanguage];
+
+      if (targetLangs.length === 0) {
+        entries.push({
+          approachName: approach.name,
+          languageId: '-',
+          status: 'skipped',
+          passedCount: 0,
+          totalCount: 0,
+          durationMs: 0,
+          reason: 'skipped: no languages registered',
+        });
+        continue;
+      }
+
+      for (const languageId of targetLangs) {
+        if (!approach.languages[languageId]) {
+          entries.push({
+            approachName: approach.name,
+            languageId,
+            status: 'skipped',
+            passedCount: 0,
+            totalCount: 0,
+            durationMs: 0,
+            reason: `skipped: no ${languageId} solution`,
+          });
+          continue;
+        }
+
+        if (!this.registry.isExecutionVerified(languageId)) {
+          entries.push({
+            approachName: approach.name,
+            languageId,
+            status: 'skipped',
+            passedCount: 0,
+            totalCount: 0,
+            durationMs: 0,
+            reason: 'skipped: no runner',
+          });
+          continue;
+        }
+
+        try {
+          const suiteResult = await this.runTests({
+            problemIdentifier: problem.id,
+            approachName: approach.name,
+            language: languageId,
+            suiteKind,
+            timeoutMs: request.timeoutMs,
+            keepTempOnFailure: request.keepTempOnFailure,
+            onWarning: request.onWarning,
+          });
+
+          const passed = suiteResult.passedCount === suiteResult.totalCount;
+          entries.push({
+            approachName: approach.name,
+            languageId,
+            status: passed ? 'passing' : 'failing',
+            passedCount: suiteResult.passedCount,
+            totalCount: suiteResult.totalCount,
+            durationMs: suiteResult.totalDurationMs,
+            reason: passed
+              ? undefined
+              : `${suiteResult.passedCount}/${suiteResult.totalCount} passed`,
+            suiteResult,
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          entries.push({
+            approachName: approach.name,
+            languageId,
+            status: 'error',
+            passedCount: 0,
+            totalCount: cases.length,
+            durationMs: 0,
+            reason: message,
+          });
+        }
+      }
+    }
+
+    return {
+      problemId: problem.id,
+      suiteKind,
+      entries,
+      hasFailures: entries.some((e) => e.status === 'failing' || e.status === 'error'),
+    };
   }
 }

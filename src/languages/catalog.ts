@@ -1,4 +1,5 @@
-import type { ProblemSignature } from './language.interface.js';
+import type { ProblemSignature } from '../config/schema.js';
+import { validateJavaSignature } from './adapters/java.js';
 
 export interface LanguageDescriptor {
   readonly id: string;
@@ -88,9 +89,171 @@ export function resolveLanguageDescriptor(rawLanguage: string): LanguageDescript
   return BY_ID_OR_ALIAS.get(rawLanguage.trim().toLowerCase());
 }
 
+export interface RenderedStarterResult {
+  readonly code: string;
+  readonly fallbackNote?: string | undefined;
+}
+
+export function renderJavaStarterCode(
+  signature?: ProblemSignature,
+  headerComment?: string,
+): RenderedStarterResult {
+  const commentLines = headerComment ? [`// ${headerComment}`] : [];
+
+  if (!signature) {
+    return {
+      code: [
+        ...commentLines,
+        'class Solution {',
+        '    // TODO: Implement solve',
+        '}',
+        '',
+      ].join('\n'),
+    };
+  }
+
+  try {
+    const validated = validateJavaSignature(signature);
+    const needsListImport =
+      validated.returnType.startsWith('List<') ||
+      validated.params.some((p) => p.type.startsWith('List<'));
+    const importLines = needsListImport ? ['import java.util.*;', ''] : [];
+    const params = validated.params.map((p) => `${p.type} ${p.name}`).join(', ');
+
+    return {
+      code: [
+        ...commentLines,
+        ...importLines,
+        'class Solution {',
+        `    public ${validated.returnType} ${validated.methodName}(${params}) {`,
+        '        throw new UnsupportedOperationException("Not implemented yet");',
+        '    }',
+        '}',
+        '',
+      ].join('\n'),
+    };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      code: [
+        ...commentLines,
+        'class Solution {',
+        `    // TODO: Implement ${signature.methodName}`,
+        '}',
+        '',
+      ].join('\n'),
+      fallbackNote: `Java signature starter fell back to generic stub (${reason})`,
+    };
+  }
+}
+
+export function renderStarterTemplateWithInfo(
+  descriptor: LanguageDescriptor,
+  options: {
+    readonly problemTitle: string;
+    readonly problemId: number;
+    readonly approachName: string;
+    readonly starterSnippet?: string | undefined;
+    readonly signature?: ProblemSignature | undefined;
+  },
+): RenderedStarterResult {
+  if (options.starterSnippet && options.starterSnippet.trim().length > 0) {
+    return { code: `${options.starterSnippet.trimEnd()}\n` };
+  }
+
+  const header = `Problem ${options.problemId}: ${options.problemTitle} (${options.approachName})`;
+  const sig = options.signature;
+  const methodName = sig?.methodName ?? 'solve';
+  const paramNames = sig ? sig.params.map((p) => p.name) : [];
+
+  switch (descriptor.id) {
+    case 'java':
+      return renderJavaStarterCode(sig, header);
+    case 'python3': {
+      const pyParams = ['self', ...paramNames].join(', ');
+      return {
+        code: [
+          `# ${header}`,
+          'class Solution:',
+          `    def ${methodName}(${pyParams}):`,
+          '        pass',
+          '',
+        ].join('\n'),
+      };
+    }
+    case 'cpp':
+      return {
+        code: [
+          `// ${header}`,
+          '#include <vector>',
+          '',
+          'class Solution {',
+          'public:',
+          `    // TODO: Implement ${methodName}(${paramNames.join(', ')})`,
+          '};',
+          '',
+        ].join('\n'),
+      };
+    case 'c':
+      return {
+        code: [
+          `// ${header}`,
+          '#include <stddef.h>',
+          '',
+          `// TODO: Implement ${methodName}(${paramNames.join(', ')})`,
+          '',
+        ].join('\n'),
+      };
+    case 'javascript':
+      return {
+        code: [
+          `// ${header}`,
+          `export function ${methodName}(${paramNames.join(', ')}) {`,
+          '  // TODO: Implement',
+          '}',
+          '',
+        ].join('\n'),
+      };
+    case 'typescript': {
+      const tsParams = paramNames.map((name) => `${name}: unknown`).join(', ');
+      return {
+        code: [
+          `// ${header}`,
+          `export function ${methodName}(${tsParams}): unknown {`,
+          '  // TODO: Implement',
+          '  return undefined;',
+          '}',
+          '',
+        ].join('\n'),
+      };
+    }
+    case 'csharp':
+      return {
+        code: [
+          `// ${header}`,
+          'public class Solution {',
+          `    // TODO: Implement ${methodName}(${paramNames.join(', ')})`,
+          '}',
+          '',
+        ].join('\n'),
+      };
+    case 'go':
+      return {
+        code: [
+          `// ${header}`,
+          'package solution',
+          '',
+          `// TODO: Implement ${methodName}(${paramNames.join(', ')})`,
+          '',
+        ].join('\n'),
+      };
+    default:
+      return { code: `// ${header}\n` };
+  }
+}
+
 /**
  * Generates an isolated, starter solution template for a problem/approach/language.
- * Execution/test harnesses are deferred to Phase 3 & 4.
  */
 export function renderStarterTemplate(
   descriptor: LanguageDescriptor,
@@ -102,83 +265,5 @@ export function renderStarterTemplate(
     readonly signature?: ProblemSignature | undefined;
   },
 ): string {
-  if (options.starterSnippet && options.starterSnippet.trim().length > 0) {
-    return `${options.starterSnippet.trimEnd()}\n`;
-  }
-
-  const header = `Problem ${options.problemId}: ${options.problemTitle} (${options.approachName})`;
-  const methodName = options.signature?.methodName ?? 'solve';
-
-  switch (descriptor.id) {
-    case 'java':
-      return [
-        `// ${header}`,
-        'class Solution {',
-        `    // TODO: Implement ${methodName}`,
-        '}',
-        '',
-      ].join('\n');
-    case 'python3':
-      return [
-        `# ${header}`,
-        'class Solution:',
-        `    def ${methodName}(self):`,
-        '        pass',
-        '',
-      ].join('\n');
-    case 'cpp':
-      return [
-        `// ${header}`,
-        '#include <vector>',
-        '',
-        'class Solution {',
-        'public:',
-        `    // TODO: Implement ${methodName}`,
-        '};',
-        '',
-      ].join('\n');
-    case 'c':
-      return [
-        `// ${header}`,
-        '#include <stddef.h>',
-        '',
-        `// TODO: Implement ${methodName}`,
-        '',
-      ].join('\n');
-    case 'javascript':
-      return [
-        `// ${header}`,
-        `export function ${methodName}() {`,
-        '  // TODO: Implement',
-        '}',
-        '',
-      ].join('\n');
-    case 'typescript':
-      return [
-        `// ${header}`,
-        `export function ${methodName}(): unknown {`,
-        '  // TODO: Implement',
-        '  return undefined;',
-        '}',
-        '',
-      ].join('\n');
-    case 'csharp':
-      return [
-        `// ${header}`,
-        'public class Solution {',
-        `    // TODO: Implement ${methodName}`,
-        '}',
-        '',
-      ].join('\n');
-    case 'go':
-      return [
-        `// ${header}`,
-        'package solution',
-        '',
-        `// TODO: Implement ${methodName}`,
-        '',
-      ].join('\n');
-    default:
-      return `// ${header}\n`;
-  }
+  return renderStarterTemplateWithInfo(descriptor, options).code;
 }

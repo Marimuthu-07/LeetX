@@ -8,6 +8,7 @@ import {
   type ProcessRunOptions,
   type ProcessRunResult,
 } from '../../utils/process.js';
+import { renderJavaStarterCode } from '../catalog.js';
 import type {
   CompileResult,
   ExecuteRequest,
@@ -968,18 +969,7 @@ export class JavaLanguageAdapter implements LanguageAdapter {
   }
 
   generateStarter(signature?: ProblemSignature): string {
-    if (!signature) {
-      return ['class Solution {', '    // TODO: Implement solve', '}', ''].join('\n');
-    }
-    const params = signature.params.map((p) => `${p.type} ${p.name}`).join(', ');
-    return [
-      'class Solution {',
-      `    public ${signature.returnType} ${signature.methodName}(${params}) {`,
-      '        // TODO: Implement',
-      '    }',
-      '}',
-      '',
-    ].join('\n');
+    return renderJavaStarterCode(signature).code;
   }
 
   async generateHarness(request: HarnessRequest): Promise<GeneratedHarness> {

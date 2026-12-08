@@ -196,5 +196,42 @@ describe('leetx test and signature CLI integration (non-TTY)', () => {
     };
     expect(listJson.examples.map((c) => c.id)).toEqual(['ex-1', 'ex-3']);
     expect(listJson.custom.map((c) => c.id)).toEqual(['cu-1']);
+
+    // Step 7: Signature-aware starter, compare, and skipped matrix run (works with or without javac)
+    const addPyApproach = await runCli(
+      [
+        'approach',
+        '1',
+        'add',
+        '--name',
+        'hashmap',
+        '--lang',
+        'python3',
+        '--time',
+        'O(n)',
+        '--space',
+        'O(n)',
+      ],
+      ws,
+    );
+    expect(addPyApproach.exitCode).toBe(0);
+
+    const compareJsonRes = await runCli(['compare', '1', '--json'], ws);
+    expect(compareJsonRes.exitCode).toBe(0);
+    const compareJson = JSON.parse(compareJsonRes.stdout) as {
+      approaches: Array<{ name: string; complexity?: { time: string; space: string } }>;
+    };
+    expect(compareJson.approaches).toHaveLength(1);
+    expect(compareJson.approaches[0]?.complexity).toEqual({ time: 'O(n)', space: 'O(n)' });
+
+    const compareTextRes = await runCli(['compare', '1'], ws);
+    expect(compareTextRes.exitCode).toBe(0);
+    expect(compareTextRes.stdout).toContain('hashmap');
+    expect(compareTextRes.stdout).toContain('O(n) / O(n)');
+
+    // Running --all-approaches when only python3 (unverified runner) is added exits 0 and prints "skipped: no runner"
+    const matrixRes = await runCli(['test', 'run', '1', '--all-approaches'], ws);
+    expect(matrixRes.exitCode).toBe(0);
+    expect(matrixRes.stdout).toContain('skipped: no runner');
   });
 });
