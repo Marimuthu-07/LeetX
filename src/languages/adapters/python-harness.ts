@@ -520,9 +520,10 @@ def main():
             user_mod = _load_solution_module()
         except SyntaxError as syn_err:
             duration_ms = (time.perf_counter() - start_perf) * 1000.0
-            detail = f"{type(syn_err).__name__}: {syn_err.msg}"
             if syn_err.lineno is not None:
-                detail += f" (line {syn_err.lineno})"
+                detail = f"{SOLUTION_FILE_NAME}:{syn_err.lineno}: {type(syn_err).__name__}: {syn_err.msg}"
+            else:
+                detail = f"{SOLUTION_FILE_NAME}: {type(syn_err).__name__}: {syn_err.msg}"
             _emit_result(real_out, result_prefix, case_id, False, None, "compile", detail, duration_ms, "")
             return
 

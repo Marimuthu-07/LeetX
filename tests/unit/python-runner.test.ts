@@ -599,7 +599,8 @@ describe('Python 3 runner end-to-end (real python3)', () => {
     });
     expect(syntaxRes.passedCount).toBe(0);
     expect(syntaxRes.results[0]?.errorKind).toBe('compile');
-    expect(syntaxRes.results[0]?.errorMessage).toContain('SyntaxError');
+    expect(syntaxRes.results[0]?.errorMessage).toMatch(/^solution\.py:\d+:\s*SyntaxError/);
+    expect(syntaxRes.results[0]?.errorMessage).not.toContain('leetx-run-');
 
     // 3. Runtime exception
     await writeFile(
@@ -647,7 +648,7 @@ describe('Python 3 runner end-to-end (real python3)', () => {
     expect(missingMethodRes.results[0]?.errorKind).toBe('runtime');
     expect(missingMethodRes.results[0]?.errorMessage).toContain('Solution.avg(double) not found');
     expect(missingMethodRes.results[0]?.errorMessage).toContain(
-      'Hint: Implement Solution.avg(double x) -> double in solution.py',
+      '\nHint: Implement Solution.avg(double x) -> double in solution.py',
     );
 
     // 6. Infinite-loop timeout (and keepTempOnFailure, no protocol lines in stdout)

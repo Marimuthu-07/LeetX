@@ -712,6 +712,9 @@ describe('Java runner end-to-end (real javac + java)', () => {
     });
     expect(compileRes.passedCount).toBe(0);
     expect(compileRes.results[0]?.errorKind).toBe('compile');
+    expect(compileRes.results[0]?.errorMessage).toContain('Solution.java:');
+    expect(compileRes.results[0]?.errorMessage).not.toContain('leetx-run-');
+    expect(compileRes.results[0]?.stderr).not.toContain('leetx-run-');
 
     // 4. Runtime exception
     await writeFile(
@@ -758,7 +761,7 @@ describe('Java runner end-to-end (real javac + java)', () => {
     });
     expect(missingMethodRes.results[0]?.errorKind).toBe('runtime');
     expect(missingMethodRes.results[0]?.errorMessage).toContain('Solution.avg(double) not found');
-    expect(missingMethodRes.results[0]?.errorMessage).toContain('Hint: Implement Solution.avg(double x) -> double');
+    expect(missingMethodRes.results[0]?.errorMessage).toContain('\nHint: Implement Solution.avg(double x) -> double in Solution.java.');
 
     // 7. Infinite loop timeout (with keepTempOnFailure preserving dir cleanly, no protocol leakage)
     await writeFile(

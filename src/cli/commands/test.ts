@@ -339,7 +339,11 @@ export function registerTestCommand(program: Command): void {
             console.log(chalk.red(`    expected: ${JSON.stringify(item.expected)}`));
             console.log(chalk.red(`    actual:   ${JSON.stringify(item.actual)}`));
           } else if (item.errorMessage) {
-            console.log(chalk.red(`    ${item.errorKind ?? 'error'}: ${item.errorMessage}`));
+            const lines = item.errorMessage.split('\n');
+            console.log(chalk.red(`    ${item.errorKind ?? 'error'}: ${lines[0]}`));
+            for (const extraLine of lines.slice(1)) {
+              console.log(chalk.red(`    ${extraLine}`));
+            }
           }
         }
       }

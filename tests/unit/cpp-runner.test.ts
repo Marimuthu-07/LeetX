@@ -613,6 +613,9 @@ describe('C++ runner end-to-end (real g++/clang++)', () => {
     });
     expect(compileRes.passedCount).toBe(0);
     expect(compileRes.results[0]?.errorKind).toBe('compile');
+    expect(compileRes.results[0]?.errorMessage).toContain('solution.cpp:');
+    expect(compileRes.results[0]?.errorMessage).not.toContain('leetx-run-');
+    expect(compileRes.results[0]?.stderr).not.toContain('leetx-run-');
 
     // 3. C++ runtime exception
     await writeFile(
@@ -660,7 +663,7 @@ describe('C++ runner end-to-end (real g++/clang++)', () => {
     expect(missingMethodRes.results[0]?.errorKind).toBe('runtime');
     expect(missingMethodRes.results[0]?.errorMessage).toContain('Solution.avg(double) not found');
     expect(missingMethodRes.results[0]?.errorMessage).toContain(
-      'Hint: Implement Solution.avg(double x) -> double in solution.cpp',
+      '\nHint: Implement Solution.avg(double x) -> double in solution.cpp',
     );
 
     // 6. Infinite loop timeout (keepTempOnFailure + no protocol leakage)

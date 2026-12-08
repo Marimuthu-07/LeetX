@@ -74,9 +74,39 @@ export function stripHarnessProtocolLines(stdout: string, nonce?: string): strin
   return filtered.join('\n');
 }
 
+export function rewriteTempPaths(
+  text: string,
+  paths: {
+    readonly copiedSolutionPath: string;
+    readonly srcDir: string;
+    readonly tempDir: string;
+  },
+  entryFileName: string,
+): string {
+  if (!text) {
+    return text;
+  }
+  const srcPrefix = paths.srcDir.endsWith(path.sep) ? paths.srcDir : `${paths.srcDir}${path.sep}`;
+  const srcSlashPrefix = `${paths.srcDir.replaceAll('\\', '/')}/`;
+  const tempPrefix = paths.tempDir.endsWith(path.sep)
+    ? paths.tempDir
+    : `${paths.tempDir}${path.sep}`;
+  const tempSlashPrefix = `${paths.tempDir.replaceAll('\\', '/')}/`;
+
+  return text
+    .replaceAll(paths.copiedSolutionPath, entryFileName)
+    .replaceAll(paths.copiedSolutionPath.replaceAll('\\', '/'), entryFileName)
+    .replaceAll(srcPrefix, '')
+    .replaceAll(srcSlashPrefix, '')
+    .replaceAll(tempPrefix, '')
+    .replaceAll(tempSlashPrefix, '')
+    .replaceAll(paths.srcDir, '')
+    .replaceAll(paths.tempDir, '');
+}
+
 function formatMissingMethodHint(signature: ProblemSignature, entryFileName: string): string {
   const paramSig = signature.params.map((p) => `${p.type} ${p.name}`).join(', ');
-  return ` Hint: Implement ${signature.className ?? 'Solution'}.${signature.methodName}(${paramSig}) -> ${signature.returnType} in ${entryFileName}.`;
+  return `\nHint: Implement ${signature.className ?? 'Solution'}.${signature.methodName}(${paramSig}) -> ${signature.returnType} in ${entryFileName}.`;
 }
 
 function parseHarnessResultLine(line: string, resultPrefix: string): HarnessResultPayload | undefined {
@@ -100,6 +130,11 @@ export function classifyCaseExecutionResult(options: {
   readonly signature: ProblemSignature;
   readonly entryFileName: string;
   readonly userCopiedBasename: string;
+  readonly tempPaths?: {
+    readonly copiedSolutionPath: string;
+    readonly srcDir: string;
+    readonly tempDir: string;
+  } | undefined;
   readonly languageDisplayName: string;
   readonly classifyHarnessFailure?:
     | ((stderr: string, userEntryFileName: string) => 'internal' | 'user')
@@ -119,6 +154,8 @@ export function classifyCaseExecutionResult(options: {
   } = options;
 
   const cleanProcStdout = stripHarnessProtocolLines(proc.stdout, nonce);
+  const sanitizePaths = (value: string) =>
+    options.tempPaths ? rewriteTempPaths(value, options.tempPaths, entryFileName) : value;
 
   if (proc.timedOut) {
     return {
@@ -127,7 +164,7 @@ export function classifyCaseExecutionResult(options: {
       passed: false,
       expected: testCase.expected,
       stdout: cleanProcStdout,
-      stderr: proc.stderr,
+      stderr: sanitizePaths(proc.stderr),
       durationMs: proc.durationMs,
       errorKind: 'timeout',
       errorMessage: `Timed out after ${timeoutMs}ms`,
@@ -141,7 +178,7 @@ export function classifyCaseExecutionResult(options: {
       passed: false,
       expected: testCase.expected,
       stdout: cleanProcStdout,
-      stderr: proc.stderr,
+      stderr: sanitizePaths(proc.stderr),
       durationMs: proc.durationMs,
       errorKind: 'runtime',
       errorMessage: 'Output limit exceeded during execution.',
@@ -150,14 +187,15 @@ export function classifyCaseExecutionResult(options: {
 
   if (!parsedResult) {
     if (classifyHarnessFailure?.(proc.stderr, userCopiedBasename) === 'internal') {
-      const errDetail = proc.stderr.trim().slice(-800) || `exitCode=${proc.exitCode ?? 'null'}`;
+      const errDetail =
+        sanitizePaths(proc.stderr).trim().slice(-800) || `exitCode=${proc.exitCode ?? 'null'}`;
       throw new LeetxError(
         'INTERNAL_HARNESS_ERROR',
         `Internal ${languageDisplayName} harness error:\n${errDetail}`,
       );
     }
 
-    const stderrTail = proc.stderr.trim().slice(-400);
+    const stderrTail = sanitizePaths(proc.stderr).trim().slice(-400);
     const signalLabel =
       proc.signal === 'SIGSEGV'
         ? 'SIGSEGV (segmentation fault)'
@@ -170,7 +208,7 @@ export function classifyCaseExecutionResult(options: {
       passed: false,
       expected: testCase.expected,
       stdout: cleanProcStdout,
-      stderr: proc.stderr,
+      stderr: sanitizePaths(proc.stderr),
       durationMs: proc.durationMs,
       errorKind: 'runtime',
       errorMessage: `Process exited without emitting a test result (exitCode=${proc.exitCode ?? 'null'}, signal=${signalLabel})${stderrTail ? `: ${stderrTail}` : ''}`,
@@ -184,7 +222,7 @@ export function classifyCaseExecutionResult(options: {
       : proc.durationMs;
 
   if (!parsedResult.ok) {
-    const rawErrMsg = parsedResult.errorMessage ?? 'Runtime error';
+    const rawErrMsg = sanitizePaths(parsedResult.errorMessage ?? 'Runtime error');
     const missingMethodHint = rawErrMsg.includes('not found')
       ? formatMissingMethodHint(signature, entryFileName)
       : '';
@@ -194,7 +232,7 @@ export function classifyCaseExecutionResult(options: {
       passed: false,
       expected: testCase.expected,
       stdout: userStdout,
-      stderr: proc.stderr,
+      stderr: sanitizePaths(proc.stderr),
       durationMs: caseDurationMs,
       errorKind: parsedResult.errorKind ?? 'runtime',
       errorMessage: `${rawErrMsg}${missingMethodHint}`,
@@ -211,7 +249,7 @@ export function classifyCaseExecutionResult(options: {
     expected: testCase.expected,
     actual: normalizedActual,
     stdout: userStdout,
-    stderr: proc.stderr,
+    stderr: sanitizePaths(proc.stderr),
     durationMs: caseDurationMs,
     errorKind: passed ? undefined : 'assertion',
     errorMessage: passed
@@ -546,15 +584,18 @@ export class LeetxTestRunner implements TestRunner {
       );
     }
 
-    const compileMsg =
+    const rawCompileMsg =
       compileRes.diagnosticSummary ?? (compileRes.stderr.trim() || 'Compilation failed');
+    const compileMsg = rewriteTempPaths(rawCompileMsg, ws, userBasename);
+    const compileStdout = rewriteTempPaths(compileRes.stdout, ws, userBasename);
+    const compileStderr = rewriteTempPaths(compileRes.stderr, ws, userBasename);
     const compileFailureResults: TestCaseResult[] = cases.map((testCase) => ({
       caseId: testCase.id,
       name: testCase.name,
       passed: false,
       expected: testCase.expected,
-      stdout: compileRes.stdout,
-      stderr: compileRes.stderr,
+      stdout: compileStdout,
+      stderr: compileStderr,
       durationMs: 0,
       errorKind: 'compile',
       errorMessage: compileMsg,
@@ -659,6 +700,11 @@ export class LeetxTestRunner implements TestRunner {
           signature,
           entryFileName,
           userCopiedBasename,
+          tempPaths: {
+            copiedSolutionPath: ws.copiedSolutionPath,
+            srcDir: ws.srcDir,
+            tempDir: ws.tempDir,
+          },
           languageDisplayName,
           classifyHarnessFailure: adapter.classifyHarnessFailure?.bind(adapter),
         }),

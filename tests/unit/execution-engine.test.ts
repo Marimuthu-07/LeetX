@@ -10,6 +10,7 @@ import {
   UNSANDBOXED_EXECUTION_WARNING,
 } from '../../src/testing/engine.js';
 import {
+  rewriteTempPaths,
   stripHarnessProtocolLines,
   validateTestTimeoutMs,
 } from '../../src/testing/test-runner.js';
@@ -364,5 +365,17 @@ describe('ExecutionEngine (node guinea-pig)', () => {
     expect(stripHarnessProtocolLines(rawStdout, runNonce)).toBe(
       `normal user stdout\n@@LEETX_${otherNonce}_RESULT@@{"fromUser":true}\n`,
     );
+
+    expect(
+      rewriteTempPaths(
+        '/tmp/leetx-run-abc/src/solution.cpp:1:77: error: undeclared\nIn /tmp/leetx-run-abc/src/leetx_harness.cpp:20',
+        {
+          copiedSolutionPath: '/tmp/leetx-run-abc/src/solution.cpp',
+          srcDir: '/tmp/leetx-run-abc/src',
+          tempDir: '/tmp/leetx-run-abc',
+        },
+        'solution.cpp',
+      ),
+    ).toBe('solution.cpp:1:77: error: undeclared\nIn leetx_harness.cpp:20');
   });
 });

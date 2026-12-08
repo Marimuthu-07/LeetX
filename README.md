@@ -112,7 +112,7 @@ leetx promote 1 --approach hashmap --lang python3 --force --yes
 | `CONFLICTING_LEETCODE_TYPE` | `Solution.java`, `solution.py`, or `solution.cpp` declares its own `ListNode` or `TreeNode` (`class`/`struct`/`typedef`/`using`) | Remove your custom `ListNode`/`TreeNode` definition; LeetX provides them automatically when the signature uses them |
 | `CONFLICTING_ENTRYPOINT` | `solution.cpp` defines `main(...)` | Remove `main()` from `solution.cpp`; LeetX generates and compiles the harness `main()` |
 | `UNSUPPORTED_SIGNATURE_TYPE` | Signature uses a non-whitelisted type (e.g. `Map<String,Integer>`), `kind: "design"`, or `void` without a mutable target | Use a whitelisted type from the table below, and pass `--mutates <param>` or a mutable array/`List` parameter for `void` methods |
-| `Solution.<method>(...) not found` | Solution class is missing the expected method name, or parameter/return types do not match | Implement the method printed in the `Hint: Implement ...` line inside the target solution file |
+| `Solution.<method>(...) not found` | Solution class is missing the expected method name, or parameter/return types do not match | Implement the method printed on the following `Hint: Implement ...` line inside the target solution file |
 | `Timed out after <ms>ms` | Solution exceeded `config.testTimeoutMs` or `--timeout <ms>` | Optimize the loop/recursion or pass `leetx test run --timeout <ms>` (valid range `100..120000`) |
 | `TOOLCHAIN_MISSING` | Required runtime/compiler (`javac`/`java`, `python3` >= 3.8, or C++17 `g++`/`clang++`) is not on `PATH` | Run `leetx doctor` (or `leetx doctor --no-record`) to see which binary is missing or below the minimum version |
 
@@ -148,22 +148,23 @@ Only function-style signatures (`kind: "function"`, `className: "Solution"`) wit
 ## Implemented Commands
 
 ```bash
+leetx [-w|--workspace <path>] <command> ...
 leetx init [--name <name>] [--lang <lang>] [--problems-dir <dir>] [--force] [--yes]
-leetx config [list | get <key> | set <key> <value>]
+leetx config [list [--json] | get <key> | set <key> <value>]
 leetx doctor [--no-record] [--json]
 leetx pick <id> [--title <title>] [--slug <slug>] [--difficulty <easy|medium|hard>] [--tags <a,b>]
 leetx list [--difficulty <level>] [--status <status>] [--tag <tag>] [--json]
 leetx show <id> [--json]
 leetx status [--json]
-leetx approach <id> add --name <name> [--lang <language>] [--time <O(...)>] [--space <O(...)>]
+leetx approach <id> add --name <name> [--lang <language>] [--display-name <title>] [--summary <text>] [--pattern <pattern>] [--time <O(...)>] [--space <O(...)>] [--activate]
 leetx approach <id> list [--json]
 leetx approach <id> remove --name <name> [--yes]
 leetx note [id] [--append <text>] [--show] [--edit]
 leetx edit [id] [--approach <name>] [--lang <language>] [--create] [--print-path]
 leetx promote <id> [--approach <name>] [--lang <language>] [--force] [--yes]
 leetx compare [id] [--approaches <a,b>] [--json]
-leetx signature set [id] --method <name> --params "<name:type,...>" --returns <type> [--mutates <paramName>] [--yes]
-leetx test add [id] --args <json-array> --expected <json> [--name <name>] [--suite examples|custom] [--mode exact|unordered_array|float_tolerance]
+leetx signature set [id] --method <name> [--params "<name:type,...>"] --returns <type> [--mutates <paramName>] [--kind <function|design>] [--class <name>] [--yes]
+leetx test add [id] --args <json-array> --expected <json> [--name <name>] [--suite examples|custom] [--mode exact|unordered_array|float_tolerance|custom_json]
 leetx test list [id] [--suite examples|custom|all] [--json]
 leetx test remove [id] --case <id> [--suite examples|custom] [--yes]
 leetx test run [id] [-a <approach>] [-l <language>] [--all-approaches] [--all-langs] [--suite examples|custom|all] [--timeout <ms>] [--keep-temp] [--json]

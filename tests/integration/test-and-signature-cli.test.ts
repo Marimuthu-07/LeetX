@@ -278,5 +278,5 @@ describe('leetx test and signature CLI integration (non-TTY)', () => {
     );
     expect(validTimeoutRes.exitCode).toBe(0);
     expect(validTimeoutRes.stdout).toContain('skipped: no runner');
-  });
+  }, 30000);
 });
