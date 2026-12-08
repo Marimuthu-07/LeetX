@@ -2,7 +2,7 @@
 
 Standalone, extensible, multi-language LeetCode practice management CLI.
 
-> **Current Status:** Step 4 (Hardened Process Runner & Temp-Dir Execution Engine) implemented — process-group timeouts, bounded output, line streaming, temp-dir isolation (`src/`/`build/`/`work/`), `leetx test add|list|remove`, `leetx signature set`, unified `LanguageRegistry`, and upgraded `leetx doctor`.
+> **Current Status:** Phase 3a: Java runner — local Java test execution (`leetx test run`) with `LeetxHarness`, signature-driven type validation, comparison modes, hardened process-group timeouts, temp-dir isolation, and unified `LanguageRegistry`/`doctor`.
 
 ## Implemented Commands
 
@@ -24,6 +24,7 @@ leetx signature set [id] --method <name> --params "<name:type,...>" --returns <t
 leetx test add [id] --args <json-array> --expected <json> [--name <name>] [--suite examples|custom] [--mode exact|unordered_array|float_tolerance]
 leetx test list [id] [--suite examples|custom|all] [--json]
 leetx test remove [id] --case <id> [--suite examples|custom] [--yes]
+leetx test run [id] [-a <approach>] [-l <language>] [--suite examples|custom|all] [--keep-temp] [--json]
 ```
 
 ## Known Limitations
@@ -32,7 +33,8 @@ leetx test remove [id] --case <id> [--suite examples|custom] [--yes]
 - **No multi-file OS transactions:** Operations updating multiple JSON/source files include JavaScript-level rollback on thrown errors, but an uncatchable `SIGKILL` or power loss mid-operation can still leave metadata out of sync.
 - **No file locking:** Concurrent LeetX processes writing `.leetx/state.json` or `tests/examples.json` are not coordinated with advisory file locks.
 - **`leetx doctor` writes `lastDoctorRunAt`:** Running `doctor` on an initialized workspace updates `lastDoctorRunAt` and `updatedAt` in `.leetx/state.json`.
-- **No local language runner or remote LeetCode submission yet:** Language execution adapters (`test run`) and LeetCode API integration are not implemented yet.
+- **Java runner whitelist gaps:** Local execution is implemented for Java function-style problems only, supporting `int`, `long`, `double`, `boolean`, `String`, `int[]`, `int[][]`, `String[]`, `List<Integer>`, and `List<String>`. Unsupported types (`void`/in-place mutations, `ListNode`, `TreeNode`, `char`, `Map`, nested generics beyond the whitelist) and `design` problems fail upfront.
+- **No other language runners or remote LeetCode submission yet:** Python, C++, C, JavaScript, TypeScript, C#, Go local execution and LeetCode API submission are not implemented yet.
 
 ## Development
 

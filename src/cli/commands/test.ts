@@ -25,6 +25,14 @@ export interface TestRemoveOptions {
   yes?: boolean;
 }
 
+export interface TestRunCommandOptions {
+  approach?: string;
+  lang?: string;
+  suite?: string;
+  keepTemp?: boolean;
+  json?: boolean;
+}
+
 function parseSuiteKind(raw?: string): TestSuiteKind | undefined {
   if (raw === undefined) {
     return undefined;
@@ -176,5 +184,85 @@ export function registerTestCommand(program: Command): void {
           `Removed test case "${removed.removedCase.id}" from ${removed.suiteKind} suite for #${removed.problem.id}.`,
         ),
       );
+    });
+
+  testCmd
+    .command('run [id]')
+    .description('Compile and execute test cases for an approach and language locally')
+    .option('-a, --approach <name>', 'Approach name (defaults to active approach)')
+    .option('-l, --lang <language>', 'Language ID (defaults to active/default language)')
+    .option('-s, --suite <suite>', 'Test suite to run (examples, custom, or all)', 'all')
+    .option('--keep-temp', 'Preserve temporary execution directory when tests or compile fail')
+    .option('--json', 'Output raw JSON results')
+    .action(async (id: string | undefined, options: TestRunCommandOptions, cmd: Command) => {
+      const globalOpts = cmd.optsWithGlobals<{ workspace?: string }>();
+      const ctx = createCliContext(globalOpts.workspace);
+
+      const suiteOpt = options.suite ?? 'all';
+      if (suiteOpt !== 'all' && suiteOpt !== 'examples' && suiteOpt !== 'custom') {
+        throw new ConfigValidationError(
+          `Invalid suite "${suiteOpt}". Expected "examples", "custom", or "all".`,
+        );
+      }
+
+      const result = await ctx.testRunner.runTests({
+        problemIdentifier: id,
+        approachName: options.approach,
+        language: options.lang,
+        suiteKind: suiteOpt,
+        keepTempOnFailure: Boolean(options.keepTemp),
+        onWarning: (msg) => {
+          console.error(chalk.yellow(msg));
+        },
+      });
+
+      if (options.json) {
+        console.log(JSON.stringify(result, null, 2));
+        if (result.passedCount < result.totalCount) {
+          process.exitCode = 1;
+        }
+        return;
+      }
+
+      console.log(
+        chalk.bold(
+          `Test Run: #${result.problemId} [${result.approachName} / ${result.languageId}] (${result.suiteKind})`,
+        ),
+      );
+      if (result.compileDurationMs !== undefined) {
+        console.log(chalk.dim(`  Compiled in ${result.compileDurationMs}ms`));
+      }
+
+      for (const item of result.results) {
+        const badge = item.passed ? chalk.green('[PASS]') : chalk.red('[FAIL]');
+        const label = item.name ? `${item.caseId} (${item.name})` : item.caseId;
+        console.log(`  ${badge} ${label} (${item.durationMs}ms)`);
+        if (item.stdout.trim().length > 0) {
+          console.log(chalk.dim(`    stdout: ${item.stdout.trimEnd()}`));
+        }
+        if (!item.passed) {
+          if (item.errorKind === 'assertion') {
+            console.log(chalk.red(`    expected: ${JSON.stringify(item.expected)}`));
+            console.log(chalk.red(`    actual:   ${JSON.stringify(item.actual)}`));
+          } else if (item.errorMessage) {
+            console.log(chalk.red(`    ${item.errorKind ?? 'error'}: ${item.errorMessage}`));
+          }
+        }
+      }
+
+      const summaryColor =
+        result.passedCount === result.totalCount ? chalk.green : chalk.red;
+      console.log(
+        summaryColor(
+          `Summary: ${result.passedCount}/${result.totalCount} passed in ${result.totalDurationMs}ms`,
+        ),
+      );
+      if (result.preservedTempDir) {
+        console.log(chalk.yellow(`Preserved temp directory: ${result.preservedTempDir}`));
+      }
+
+      if (result.passedCount < result.totalCount) {
+        process.exitCode = 1;
+      }
     });
 }

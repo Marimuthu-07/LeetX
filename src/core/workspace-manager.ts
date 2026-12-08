@@ -352,7 +352,9 @@ export class WorkspaceManager {
 
   private formatLanguageDoctorCheck(entry: LanguageStatusEntry): DoctorCheck {
     const execState = entry.executionVerified
-      ? 'execution verified'
+      ? entry.toolchain.detected
+        ? 'execution verified'
+        : 'runner implemented (toolchain missing)'
       : 'local execution: not implemented yet';
 
     if (entry.toolchain.detected) {

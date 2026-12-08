@@ -4,6 +4,7 @@ import {
   type ProcessRunOptions,
   type ProcessRunResult,
 } from '../utils/process.js';
+import { JavaLanguageAdapter } from './adapters/java.js';
 import {
   resolveLanguageDescriptor,
   SUPPORTED_LANGUAGES,
@@ -476,5 +477,7 @@ export class LanguageRegistry {
 }
 
 export function createDefaultLanguageRegistry(probeDeps?: ToolchainProbeDeps): LanguageRegistry {
-  return new LanguageRegistry(probeDeps);
+  const registry = new LanguageRegistry(probeDeps);
+  registry.registerAdapter(new JavaLanguageAdapter(probeDeps));
+  return registry;
 }

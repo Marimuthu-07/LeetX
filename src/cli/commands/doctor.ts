@@ -53,7 +53,9 @@ export function registerDoctorCommand(program: Command): void {
               .join(', ') || 'ok'})`
           : `toolchain not detected (missing: ${lang.toolchain.missing.join(', ')})`;
         const execText = lang.executionVerified
-          ? chalk.green('execution verified')
+          ? lang.toolchain.detected
+            ? chalk.green('execution verified')
+            : chalk.yellow('runner implemented (toolchain missing)')
           : chalk.dim('local execution: not implemented yet');
         const noteText = lang.toolchain.notes ? chalk.dim(` [${lang.toolchain.notes}]`) : '';
         console.log(

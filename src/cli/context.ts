@@ -9,6 +9,7 @@ import {
   type LanguageRegistry,
 } from '../languages/registry.js';
 import { JsonStorageBackend } from '../storage/json-storage.js';
+import { LeetxTestRunner } from '../testing/test-runner.js';
 
 export interface CliContext {
   readonly workspaceRoot: string;
@@ -19,6 +20,7 @@ export interface CliContext {
   readonly approachManager: ApproachManager;
   readonly submissionManager: SubmissionManager;
   readonly testCaseManager: TestCaseManager;
+  readonly testRunner: LeetxTestRunner;
 }
 
 export function createCliContext(workspaceRoot?: string): CliContext {
@@ -30,6 +32,13 @@ export function createCliContext(workspaceRoot?: string): CliContext {
   const approachManager = new ApproachManager(storage, problemManager);
   const submissionManager = new SubmissionManager(storage, problemManager, approachManager);
   const testCaseManager = new TestCaseManager(storage, problemManager);
+  const testRunner = new LeetxTestRunner({
+    storage,
+    problemManager,
+    approachManager,
+    testCaseManager,
+    registry: languageRegistry,
+  });
 
   return {
     workspaceRoot: resolvedRoot,
@@ -40,5 +49,6 @@ export function createCliContext(workspaceRoot?: string): CliContext {
     approachManager,
     submissionManager,
     testCaseManager,
+    testRunner,
   };
 }

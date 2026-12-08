@@ -76,7 +76,11 @@ describe('leetx CLI integration (built dist/cli/index.js)', () => {
     expect(doctorJson.hasErrors).toBe(false);
     expect(doctorJson.checks.length).toBeGreaterThan(0);
     expect(doctorJson.languages).toHaveLength(8);
-    expect(doctorJson.languages.every((l) => l.catalogued && !l.executionVerified)).toBe(true);
+    expect(
+      doctorJson.languages.every(
+        (l) => l.catalogued && l.executionVerified === (l.descriptor.id === 'java'),
+      ),
+    ).toBe(true);
 
     const doctorTextRes = await runCli(['doctor'], ws);
     expect(doctorTextRes.exitCode).toBe(0);

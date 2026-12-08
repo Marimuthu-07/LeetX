@@ -39,20 +39,20 @@ function okResult(stdout: string, stderr = ''): ProcessRunResult {
 }
 
 describe('LanguageRegistry', () => {
-  it('marks executionVerified=false for all catalogued languages in Step 3', async () => {
+  it('marks executionVerified=true for java ONLY and false for all other catalogued languages', async () => {
     const registry = createDefaultLanguageRegistry();
     const descriptors = registry.listDescriptors();
     expect(descriptors).toHaveLength(8);
 
     for (const descriptor of descriptors) {
-      expect(registry.isExecutionVerified(descriptor.id)).toBe(false);
+      expect(registry.isExecutionVerified(descriptor.id)).toBe(descriptor.id === 'java');
     }
 
     const detected = await registry.detectAll();
     expect(detected).toHaveLength(8);
     for (const entry of detected) {
       expect(entry.catalogued).toBe(true);
-      expect(entry.executionVerified).toBe(false);
+      expect(entry.executionVerified).toBe(entry.descriptor.id === 'java');
     }
   });
 
