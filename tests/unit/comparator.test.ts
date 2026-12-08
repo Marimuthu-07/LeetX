@@ -66,4 +66,38 @@ describe('comparator', () => {
   it('produces deterministic canonical JSON regardless of object key order', () => {
     expect(canonicalJson({ b: 1, a: -0 })).toBe('{"a":0,"b":1}');
   });
+
+  it('compares widened Java scalar/array/nested-list/tree representations accurately', () => {
+    // char / char[] / char[][]
+    expect(compareValues(['o', 'l', 'l', 'e', 'h'], ['o', 'l', 'l', 'e', 'h'], 'exact')).toBe(true);
+    expect(compareValues([['a', 'b'], ['c', '.']], [['a', 'b'], ['c', '.']], 'exact')).toBe(true);
+
+    // String[][] & List<List<String>> unordered outer order
+    expect(
+      compareValues(
+        [['eat', 'tea'], ['tan'], ['bat']],
+        [['bat'], ['eat', 'tea'], ['tan']],
+        'unordered_array',
+      ),
+    ).toBe(true);
+    expect(
+      compareValues(
+        [[1, 2], [3]],
+        [[3], [1, 2]],
+        'unordered_array',
+      ),
+    ).toBe(true);
+
+    // boolean[] & long[]
+    expect(compareValues([true, false, true], [true, false, true], 'exact')).toBe(true);
+    expect(compareValues([10000000000, -5], [10000000000, -5], 'exact')).toBe(true);
+
+    // double[] with float_tolerance
+    expect(compareValues([0.5, 1.333333], [0.5, 1.33333], 'float_tolerance')).toBe(true);
+    expect(compareValues([0.5, 1.333333], [0.5, 1.4], 'float_tolerance')).toBe(false);
+
+    // TreeNode level-order with null & ListNode arrays
+    expect(compareValues([1, null, 2, 3], [1, null, 2, 3], 'exact')).toBe(true);
+    expect(compareValues([], [], 'exact')).toBe(true);
+  });
 });

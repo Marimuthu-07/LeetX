@@ -67,15 +67,12 @@ export class ExecutionEngine {
     emitUnsandboxedWarningOnce(options.onWarning);
 
     const tempDir = await mkdtemp(path.join(os.tmpdir(), 'leetx-run-'));
-    const srcDir = path.join(tempDir, 'src');
-    const buildDir = path.join(tempDir, 'build');
-    const workDir = path.join(tempDir, 'work');
-    const entryFileName = options.entryFileName ?? path.basename(options.sourceFilePath);
-    const copiedSolutionPath = path.join(srcDir, entryFileName);
-
     const signalTarget: SignalTarget = options.signalTarget ?? process;
     const activeAbortCallbacks = new Set<() => void>();
     let abortedBySignal = false;
+    let listenersRegistered = false;
+    let completedCallback = false;
+    let failed = true;
 
     const onTerminationSignal = (): void => {
       abortedBySignal = true;
@@ -93,11 +90,17 @@ export class ExecutionEngine {
       }
     };
 
-    signalTarget.on('SIGINT', onTerminationSignal);
-    signalTarget.on('SIGTERM', onTerminationSignal);
-
-    let failed = true;
     try {
+      const srcDir = path.join(tempDir, 'src');
+      const buildDir = path.join(tempDir, 'build');
+      const workDir = path.join(tempDir, 'work');
+      const entryFileName = options.entryFileName ?? path.basename(options.sourceFilePath);
+      const copiedSolutionPath = path.join(srcDir, entryFileName);
+
+      signalTarget.on('SIGINT', onTerminationSignal);
+      signalTarget.on('SIGTERM', onTerminationSignal);
+      listenersRegistered = true;
+
       await mkdir(srcDir, { recursive: true });
       await mkdir(buildDir, { recursive: true });
       await mkdir(workDir, { recursive: true });
@@ -135,6 +138,7 @@ export class ExecutionEngine {
       };
 
       const outcome = await callback(workspace);
+      completedCallback = true;
       failed = !outcome.ok;
 
       return {
@@ -144,10 +148,15 @@ export class ExecutionEngine {
           failed && options.keepTempOnFailure && !abortedBySignal ? tempDir : undefined,
       };
     } finally {
-      signalTarget.off('SIGINT', onTerminationSignal);
-      signalTarget.off('SIGTERM', onTerminationSignal);
+      if (listenersRegistered) {
+        signalTarget.off('SIGINT', onTerminationSignal);
+        signalTarget.off('SIGTERM', onTerminationSignal);
+      }
 
-      const shouldPreserve = failed && Boolean(options.keepTempOnFailure) && !abortedBySignal;
+      // Only preserve tempDir when callback returned a structured result with keepTempOnFailure;
+      // thrown errors never expose preservedTempDir and must always be cleaned up.
+      const shouldPreserve =
+        completedCallback && failed && Boolean(options.keepTempOnFailure) && !abortedBySignal;
       if (!shouldPreserve) {
         await rm(tempDir, { recursive: true, force: true }).catch(() => {});
       }

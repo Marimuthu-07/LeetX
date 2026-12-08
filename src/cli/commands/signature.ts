@@ -1,8 +1,10 @@
 import chalk from 'chalk';
 import type { Command } from 'commander';
+import { ConfigValidationError } from '../../core/errors.js';
 import {
   parseSignatureParams,
   validateMethodName,
+  validateSignatureMutates,
   validateTypeExpression,
 } from '../../core/signature-parser.js';
 import { createCliContext } from '../context.js';
@@ -12,6 +14,7 @@ export interface SignatureSetOptions {
   method: string;
   params: string;
   returns: string;
+  mutates?: string;
   kind?: 'function' | 'design';
   class?: string;
   yes?: boolean;
@@ -27,7 +30,8 @@ export function registerSignatureCommand(program: Command): void {
     .description('Set or update the method signature for a problem')
     .requiredOption('-m, --method <name>', 'Method name (e.g. twoSum)')
     .option('-p, --params <list>', 'Comma-separated parameters (e.g. "nums:int[],target:int")', '')
-    .requiredOption('-r, --returns <type>', 'Return type (e.g. int[])')
+    .requiredOption('-r, --returns <type>', 'Return type (e.g. int[], void)')
+    .option('--mutates <paramName>', 'Parameter mutated in-place when return type is void')
     .option('-k, --kind <kind>', 'Signature kind (function or design)', 'function')
     .option('-c, --class <name>', 'Class name (defaults to Solution)', 'Solution')
     .option('-y, --yes', 'Confirm overwriting an existing signature non-interactively')
@@ -37,8 +41,9 @@ export function registerSignatureCommand(program: Command): void {
 
       // Validate input early before checking overwrite confirmation.
       validateMethodName(options.method);
-      parseSignatureParams(options.params);
-      validateTypeExpression(options.returns, 'return type');
+      const parsedParams = parseSignatureParams(options.params);
+      const parsedReturn = validateTypeExpression(options.returns, 'return type');
+      validateSignatureMutates(parsedReturn, parsedParams, options.mutates);
 
       const existing = await ctx.problemManager.resolveProblemOrActive(id);
       let allowOverwrite = false;
@@ -63,17 +68,19 @@ export function registerSignatureCommand(program: Command): void {
         methodName: options.method,
         params: options.params,
         returnType: options.returns,
+        mutates: options.mutates,
         overwrite: allowOverwrite,
       });
 
       const paramList = result.signature.params.map((p) => `${p.name}: ${p.type}`).join(', ');
+      const mutatesNote = result.signature.mutates ? ` (mutates: ${result.signature.mutates})` : '';
       console.log(
         chalk.green(
           `${result.overwritten ? 'Updated' : 'Set'} signature for #${result.problem.id} ${result.problem.title}`,
         ),
       );
       console.log(
-        `  ${result.signature.className ?? 'Solution'}.${result.signature.methodName}(${paramList}) -> ${result.signature.returnType}`,
+        `  ${result.signature.className ?? 'Solution'}.${result.signature.methodName}(${paramList}) -> ${result.signature.returnType}${mutatesNote}`,
       );
     });
 }

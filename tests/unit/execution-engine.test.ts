@@ -275,11 +275,11 @@ describe('ExecutionEngine (node guinea-pig)', () => {
     expect(await pathExists(failKeep.preservedTempDir!)).toBe(true);
     expect(await pathExists(path.join(failKeep.preservedTempDir!, 'src', 'fail.mjs'))).toBe(true);
 
-    // Thrown error still cleans up temp dir
+    // Thrown error still cleans up temp dir (even when keepTempOnFailure=true)
     let tempDirThrown = '';
     await expect(
       engine.runInTempWorkspace(
-        { sourceFilePath: solutionPath, onWarning: () => {} },
+        { sourceFilePath: solutionPath, keepTempOnFailure: true, onWarning: () => {} },
         async (ws) => {
           tempDirThrown = ws.tempDir;
           throw new Error('unexpected runner crash');

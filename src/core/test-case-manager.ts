@@ -21,6 +21,7 @@ import type { ProblemManager } from './problem-manager.js';
 import {
   parseSignatureParams,
   validateMethodName,
+  validateSignatureMutates,
   validateTypeExpression,
 } from './signature-parser.js';
 
@@ -33,6 +34,7 @@ export interface SetSignatureInput {
   readonly methodName: string;
   readonly params: string;
   readonly returnType: string;
+  readonly mutates?: string | undefined;
   readonly overwrite?: boolean | undefined;
 }
 
@@ -128,12 +130,15 @@ export class TestCaseManager {
     const returnType = validateTypeExpression(input.returnType, 'return type');
     const className = input.className?.trim() || 'Solution';
 
+    const mutates = validateSignatureMutates(returnType, params, input.mutates);
+
     const signature = ProblemSignatureSchema.parse({
       kind: input.kind ?? 'function',
       className,
       methodName,
       params,
       returnType,
+      mutates,
     });
 
     const updatedProblem = ProblemMetadataSchema.parse({

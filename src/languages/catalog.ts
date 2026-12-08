@@ -1,5 +1,5 @@
 import type { ProblemSignature } from '../config/schema.js';
-import { validateJavaSignature } from './adapters/java.js';
+import { validateJavaSignature } from './adapters/java-harness.js';
 
 export interface LanguageDescriptor {
   readonly id: string;
@@ -119,6 +119,10 @@ export function renderJavaStarterCode(
       validated.params.some((p) => p.type.startsWith('List<'));
     const importLines = needsListImport ? ['import java.util.*;', ''] : [];
     const params = validated.params.map((p) => `${p.type} ${p.name}`).join(', ');
+    const bodyLine =
+      validated.returnType === 'void'
+        ? '        // TODO: Modify input in-place'
+        : '        throw new UnsupportedOperationException("Not implemented yet");';
 
     return {
       code: [
@@ -126,7 +130,7 @@ export function renderJavaStarterCode(
         ...importLines,
         'class Solution {',
         `    public ${validated.returnType} ${validated.methodName}(${params}) {`,
-        '        throw new UnsupportedOperationException("Not implemented yet");',
+        bodyLine,
         '    }',
         '}',
         '',

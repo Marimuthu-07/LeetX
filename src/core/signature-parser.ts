@@ -166,3 +166,51 @@ export function parseSignatureParams(rawParams: string): MethodParameter[] {
 
   return params;
 }
+
+export function isMutableSignatureType(type: string): boolean {
+  return (
+    type.endsWith('[]') ||
+    /^List<.+>$/.test(type) ||
+    type === 'ListNode' ||
+    type === 'TreeNode'
+  );
+}
+
+export function validateSignatureMutates(
+  returnType: string,
+  params: readonly MethodParameter[],
+  rawMutates?: string,
+): string | undefined {
+  if (rawMutates !== undefined) {
+    const trimmedMutates = rawMutates.trim();
+    if (!trimmedMutates) {
+      throw new ConfigValidationError('Invalid --mutates parameter name: cannot be empty.');
+    }
+    if (returnType !== 'void') {
+      throw new ConfigValidationError(
+        `--mutates is only valid when return type is "void", received "${returnType}".`,
+      );
+    }
+    const targetParam = params.find((p) => p.name === trimmedMutates);
+    if (!targetParam) {
+      const available = params.map((p) => p.name).join(', ') || 'none';
+      throw new ConfigValidationError(
+        `--mutates parameter "${trimmedMutates}" not found in signature parameters (${available}).`,
+      );
+    }
+    if (!isMutableSignatureType(targetParam.type)) {
+      throw new ConfigValidationError(
+        `--mutates target "${trimmedMutates}" has non-mutable type "${targetParam.type}"; expected an array or List type.`,
+      );
+    }
+    return trimmedMutates;
+  }
+
+  if (returnType === 'void' && !params.some((p) => isMutableSignatureType(p.type))) {
+    throw new ConfigValidationError(
+      'Return type "void" requires --mutates <param> or at least one mutable array/List parameter.',
+    );
+  }
+
+  return undefined;
+}

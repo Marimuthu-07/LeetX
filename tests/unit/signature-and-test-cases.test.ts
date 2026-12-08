@@ -149,6 +149,89 @@ describe('TestCaseManager (signature & test cases)', () => {
     });
     expect(updated.overwritten).toBe(true);
     expect(updated.signature.methodName).toBe('twoSumFast');
+
+    // --mutates validation
+    await expect(
+      tests.setProblemSignature({
+        problemIdentifier: 1,
+        methodName: 'twoSumFast',
+        params: 'nums:int[],target:int',
+        returnType: 'int[]',
+        mutates: 'nums',
+        overwrite: true,
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+
+    await expect(
+      tests.setProblemSignature({
+        problemIdentifier: 1,
+        methodName: 'reverse',
+        params: 's:char[]',
+        returnType: 'void',
+        mutates: 'missing',
+        overwrite: true,
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+
+    await expect(
+      tests.setProblemSignature({
+        problemIdentifier: 1,
+        methodName: 'scalarOnly',
+        params: 'n:int,label:String',
+        returnType: 'void',
+        overwrite: true,
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+
+    await expect(
+      tests.setProblemSignature({
+        problemIdentifier: 1,
+        methodName: 'noParams',
+        params: '',
+        returnType: 'void',
+        overwrite: true,
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+
+    await expect(
+      tests.setProblemSignature({
+        problemIdentifier: 1,
+        methodName: 'mutateScalar',
+        params: 'n:int,s:char[]',
+        returnType: 'void',
+        mutates: 'n',
+        overwrite: true,
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+
+    const implicitArrayVoid = await tests.setProblemSignature({
+      problemIdentifier: 1,
+      methodName: 'reverse',
+      params: 's:char[]',
+      returnType: 'void',
+      overwrite: true,
+    });
+    expect(implicitArrayVoid.signature.returnType).toBe('void');
+    expect(implicitArrayVoid.signature.mutates).toBeUndefined();
+
+    const implicitListVoid = await tests.setProblemSignature({
+      problemIdentifier: 1,
+      methodName: 'fillList',
+      params: 'out:List<Integer>,n:int',
+      returnType: 'void',
+      overwrite: true,
+    });
+    expect(implicitListVoid.signature.returnType).toBe('void');
+
+    const voidSig = await tests.setProblemSignature({
+      problemIdentifier: 1,
+      methodName: 'reverse',
+      params: 's:char[]',
+      returnType: 'void',
+      mutates: 's',
+      overwrite: true,
+    });
+    expect(voidSig.signature.mutates).toBe('s');
   });
 
   it('adds, lists, and removes test cases with monotonic non-reusable IDs', async () => {

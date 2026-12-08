@@ -21,7 +21,7 @@ leetx note [id] [--append <text>] [--show] [--edit]
 leetx edit [id] [--approach <name>] [--lang <language>] [--create] [--print-path]
 leetx promote <id> [--approach <name>] [--lang <language>] [--force] [--yes]
 leetx compare [id] [--approaches <a,b>] [--json]
-leetx signature set [id] --method <name> --params "<name:type,...>" --returns <type> [--yes]
+leetx signature set [id] --method <name> --params "<name:type,...>" --returns <type> [--mutates <paramName>] [--yes]
 leetx test add [id] --args <json-array> --expected <json> [--name <name>] [--suite examples|custom] [--mode exact|unordered_array|float_tolerance]
 leetx test list [id] [--suite examples|custom|all] [--json]
 leetx test remove [id] --case <id> [--suite examples|custom] [--yes]
@@ -34,7 +34,7 @@ leetx test run [id] [-a <approach>] [-l <language>] [--all-approaches] [--all-la
 - **No multi-file OS transactions:** Operations updating multiple JSON/source files include JavaScript-level rollback on thrown errors, but an uncatchable `SIGKILL` or power loss mid-operation can still leave metadata out of sync.
 - **No file locking:** Concurrent LeetX processes writing `.leetx/state.json` or `tests/examples.json` are not coordinated with advisory file locks.
 - **`leetx doctor` writes `lastDoctorRunAt`:** Running `doctor` on an initialized workspace updates `lastDoctorRunAt` and `updatedAt` in `.leetx/state.json`.
-- **Java runner whitelist gaps:** Local execution is implemented for Java function-style problems only, supporting `int`, `long`, `double`, `boolean`, `String`, `int[]`, `int[][]`, `String[]`, `List<Integer>`, and `List<String>`. Unsupported types (`void`/in-place mutations, `ListNode`, `TreeNode`, `char`, `Map`, nested generics beyond the whitelist) and `design` problems fail upfront.
+- **Java runner whitelist gaps:** Local execution is implemented for Java function-style problems only, supporting scalars (`int`, `long`, `double`, `boolean`, `char`, `String`), 1D/2D arrays (`int[]`, `long[]`, `double[]`, `boolean[]`, `char[]`, `String[]`, `int[][]`, `String[][]`, `char[][]`), lists (`List<Integer>`, `List<String>`, `List<List<Integer>>`, `List<List<String>>`), `ListNode`, `TreeNode`, and in-place `void` methods (`--mutates`). Unsupported types (`Map`, `Set`, `Node` with random/graph pointers, arbitrary generic nesting) and `design` problems fail upfront.
 - **No other language runners or remote LeetCode submission yet:** Python, C++, C, JavaScript, TypeScript, C#, Go local execution and LeetCode API submission are not implemented yet.
 
 ## Development

@@ -98,8 +98,24 @@ describe('signature-aware starter generation', () => {
     });
     expect(sigPy.code).toContain('def twoSum(self, nums, target):');
 
-    // 4. Unsupported Java type falls back cleanly with a note
+    // 4. Unsupported Java type (e.g. Map<String,Integer>) falls back cleanly with a note
     const fallbackJava = renderStarterTemplateWithInfo(javaDesc, {
+      problemId: 2,
+      problemTitle: 'Clone Graph',
+      approachName: 'dfs',
+      signature: {
+        kind: 'function',
+        className: 'Solution',
+        methodName: 'cloneMap',
+        params: [{ name: 'graph', type: 'Map<String,Integer>' }],
+        returnType: 'Map<String,Integer>',
+      },
+    });
+    expect(fallbackJava.code).toContain('// TODO: Implement cloneMap');
+    expect(fallbackJava.fallbackNote).toContain('Map<String,Integer>');
+
+    // 4b. Widened ListNode type now generates a full signature-aware Java starter
+    const listNodeJava = renderStarterTemplateWithInfo(javaDesc, {
       problemId: 2,
       problemTitle: 'Add Two Numbers',
       approachName: 'iterative',
@@ -114,8 +130,8 @@ describe('signature-aware starter generation', () => {
         returnType: 'ListNode',
       },
     });
-    expect(fallbackJava.code).toContain('// TODO: Implement addTwoNumbers');
-    expect(fallbackJava.fallbackNote).toContain('ListNode');
+    expect(listNodeJava.fallbackNote).toBeUndefined();
+    expect(listNodeJava.code).toContain('public ListNode addTwoNumbers(ListNode l1, ListNode l2)');
 
     // 5. Integration with ApproachManager: signature set AFTER stub exists never overwrites
     const { approaches, tests } = await makeWorkspace();

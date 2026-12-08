@@ -83,6 +83,7 @@ export const ProblemSignatureSchema = z.object({
   methodName: z.string().min(1),
   params: z.array(MethodParameterSchema),
   returnType: z.string().min(1),
+  mutates: z.string().min(1).optional(),
 });
 
 export const ProblemSourceSchema = z.object({

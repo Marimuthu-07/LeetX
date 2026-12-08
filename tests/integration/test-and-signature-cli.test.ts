@@ -115,6 +115,34 @@ describe('leetx test and signature CLI integration (non-TTY)', () => {
     );
     expect(sigOverwriteOk.exitCode).toBe(0);
 
+    // void without --mutates or any array/List parameter is rejected upfront (before overwrite prompt)
+    const voidScalarOnly = await runCli(
+      ['signature', 'set', '1', '--method', 'badVoid', '--params', 'n:int', '--returns', 'void'],
+      ws,
+    );
+    expect(voidScalarOnly.exitCode).toBe(1);
+    expect(voidScalarOnly.stderr).toContain('CONFIG_VALIDATION_ERROR');
+
+    // void with --mutates pointing at a scalar is rejected upfront
+    const voidMutatesScalar = await runCli(
+      [
+        'signature',
+        'set',
+        '1',
+        '--method',
+        'badMutates',
+        '--params',
+        'n:int,s:char[]',
+        '--returns',
+        'void',
+        '--mutates',
+        'n',
+      ],
+      ws,
+    );
+    expect(voidMutatesScalar.exitCode).toBe(1);
+    expect(voidMutatesScalar.stderr).toContain('CONFIG_VALIDATION_ERROR');
+
     const showAfterSig = await runCli(['show', '1', '--json'], ws);
     const showJson = JSON.parse(showAfterSig.stdout) as {
       metadata: { title: string; tags: string[]; signature: { methodName: string } };

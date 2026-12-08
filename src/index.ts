@@ -7,6 +7,7 @@ export * from './core/signature-parser.js';
 export * from './core/submission-manager.js';
 export * from './core/test-case-manager.js';
 export * from './core/workspace-manager.js';
+export * from './languages/adapters/java-harness.js';
 export * from './languages/adapters/java.js';
 export * from './languages/catalog.js';
 export * from './languages/language.interface.js';
