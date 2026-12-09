@@ -1,4 +1,4 @@
-import { readFile, unlink } from 'node:fs/promises';
+import { lstat, readFile, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import {
   APPROACH_FILE_NAME,
@@ -15,7 +15,10 @@ import {
   atomicWriteText,
   createFileExclusive,
   ensureDir,
-  pathExists,
+  pathExistsStrict,
+  removeIgnoringEnoent,
+  resolveRealLockKey,
+  withInProcessLock,
 } from '../storage/atomic-fs.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
 import {
@@ -24,7 +27,7 @@ import {
   resolveSubmissionLanguageDir,
 } from '../utils/paths.js';
 import type { ApproachManager } from './approach-manager.js';
-import { ConflictError } from './errors.js';
+import { ConflictError, runRollback, type RollbackStep } from './errors.js';
 import type { ProblemManager } from './problem-manager.js';
 
 export interface PromoteSubmissionInput {
@@ -57,185 +60,285 @@ export class SubmissionManager {
   private readonly storage: StorageBackend;
   private readonly problemManager: ProblemManager;
   private readonly approachManager: ApproachManager;
+  private readonly removeFileFn: (filePath: string) => Promise<void>;
+  private readonly writeTextFileFn: (filePath: string, content: string) => Promise<void>;
+  private readonly createFileExclusiveFn: (filePath: string, content: string) => Promise<boolean>;
+  private readonly ensureDirFn: (dirPath: string) => Promise<void>;
+  private readonly removeEmptyDirFn: (dirPath: string) => Promise<void>;
+  private readonly lstatFn: (targetPath: string) => Promise<unknown>;
 
   constructor(
     storage: StorageBackend,
     problemManager: ProblemManager,
     approachManager: ApproachManager,
+    options?: {
+      readonly removeFile?: ((filePath: string) => Promise<void>) | undefined;
+      readonly writeTextFile?: ((filePath: string, content: string) => Promise<void>) | undefined;
+      readonly createFileExclusive?: ((filePath: string, content: string) => Promise<boolean>) | undefined;
+      readonly ensureDir?: ((dirPath: string) => Promise<void>) | undefined;
+      readonly removeEmptyDir?: ((dirPath: string) => Promise<void>) | undefined;
+      readonly lstat?: ((targetPath: string) => Promise<unknown>) | undefined;
+    },
   ) {
     this.storage = storage;
     this.problemManager = problemManager;
     this.approachManager = approachManager;
+    this.removeFileFn = options?.removeFile ?? ((filePath) => unlink(filePath));
+    this.writeTextFileFn = options?.writeTextFile ?? atomicWriteText;
+    this.createFileExclusiveFn = options?.createFileExclusive ?? createFileExclusive;
+    this.ensureDirFn = options?.ensureDir ?? ensureDir;
+    this.removeEmptyDirFn = options?.removeEmptyDir ?? ((dirPath) => rmdir(dirPath));
+    this.lstatFn = options?.lstat ?? ((targetPath) => lstat(targetPath));
   }
 
+  /**
+   * Promotes an approach solution into submissions/.
+   * Shares the per-approaches-root single-process lock (`approach:<realApproachesDir>`) with
+   * ApproachManager so promotion cannot race with approach addition or removal in one Node.js process.
+   */
   async promoteApproach(input: PromoteSubmissionInput): Promise<PromoteSubmissionResult> {
     const allowOverwrite = input.overwrite === true;
     const config = await this.storage.readConfig();
-    const resolved = await this.approachManager.resolveSolutionFile({
-      problemIdentifier: input.problemIdentifier,
-      approachName: input.approachName,
-      language: input.language,
-      createLanguageIfMissing: false,
-    });
+    const { problemDir } = await this.problemManager.resolveProblem(input.problemIdentifier);
+    const subdirs = resolveProblemSubdirs(problemDir, config.directories);
+    const lockKey = `approach:${await resolveRealLockKey(subdirs.approachesDir)}`;
 
-    const subdirs = resolveProblemSubdirs(resolved.problemDir, config.directories);
-    const submissionLangDir = resolveSubmissionLanguageDir(
-      subdirs.submissionsDir,
-      resolved.language.id,
-    );
-    const langState = resolved.approach.languages[resolved.language.id];
-    const entryFile = langState?.entryFile ?? resolved.language.defaultEntryFile;
-    const submissionFilePath = path.join(submissionLangDir, entryFile);
+    return withInProcessLock(lockKey, async () => {
+      const resolved = await this.approachManager.resolveSolutionFile({
+        problemIdentifier: input.problemIdentifier,
+        approachName: input.approachName,
+        language: input.language,
+        createLanguageIfMissing: false,
+      });
 
-    const manifestPath = path.join(subdirs.submissionsDir, SUBMISSION_MANIFEST_FILE_NAME);
-    const manifestExisted = await pathExists(manifestPath);
-    const previousManifest = await this.storage.readSubmissionManifest(subdirs.submissionsDir);
-    const previousApproach = resolved.approach;
-
-    const alreadyExists = await pathExists(submissionFilePath);
-    if (alreadyExists && !allowOverwrite) {
-      throw new ConflictError(
-        `Submission file already exists at "${submissionFilePath}". Pass --force (with confirmation) to overwrite it.`,
+      const submissionLangDir = resolveSubmissionLanguageDir(
+        subdirs.submissionsDir,
+        resolved.language.id,
       );
-    }
+      const langState = resolved.approach.languages[resolved.language.id];
+      const entryFile = langState?.entryFile ?? resolved.language.defaultEntryFile;
+      const submissionFilePath = path.join(submissionLangDir, entryFile);
 
-    const previousSubmissionContent =
-      alreadyExists && allowOverwrite ? await readFile(submissionFilePath, 'utf8') : null;
+      const manifestPath = path.join(subdirs.submissionsDir, SUBMISSION_MANIFEST_FILE_NAME);
+      const manifestExisted = await pathExistsStrict(manifestPath, this.lstatFn);
+      const previousManifest = await this.storage.readSubmissionManifest(subdirs.submissionsDir);
+      const previousApproach = resolved.approach;
 
-    const sourceContent = await readFile(resolved.filePath, 'utf8');
-    await ensureDir(submissionLangDir);
-
-    if (allowOverwrite) {
-      await atomicWriteText(submissionFilePath, sourceContent);
-    } else {
-      const created = await createFileExclusive(submissionFilePath, sourceContent);
-      if (!created) {
+      const alreadyExists = await pathExistsStrict(submissionFilePath, this.lstatFn);
+      if (alreadyExists && !allowOverwrite) {
         throw new ConflictError(
-          `Refusing to overwrite existing submission file "${submissionFilePath}".`,
+          `Submission file already exists at "${submissionFilePath}". Pass --force (with confirmation) to overwrite it.`,
         );
       }
-    }
 
-    const restoreSubmissionFile = async (): Promise<void> => {
-      if (previousSubmissionContent !== null) {
-        await atomicWriteText(submissionFilePath, previousSubmissionContent).catch(() => {});
-      } else {
-        await unlink(submissionFilePath).catch(() => {});
-      }
-    };
+      const previousSubmissionContent =
+        alreadyExists && allowOverwrite ? await readFile(submissionFilePath, 'utf8') : null;
 
-    const restoreManifest = async (): Promise<void> => {
-      if (manifestExisted) {
-        await this.storage
-          .writeSubmissionManifest(subdirs.submissionsDir, previousManifest)
-          .catch(() => {});
-      } else {
-        await unlink(manifestPath).catch(() => {});
-      }
-    };
+      const sourceContent = await readFile(resolved.filePath, 'utf8');
+      const now = new Date().toISOString();
+      const relativeSource = path.relative(resolved.problemDir, resolved.filePath);
 
-    const now = new Date().toISOString();
-    const relativeSource = path.relative(resolved.problemDir, resolved.filePath);
-
-    const updatedManifest = SubmissionManifestSchema.parse({
-      schemaVersion: CURRENT_SCHEMA_VERSION,
-      entries: {
-        ...previousManifest.entries,
-        [resolved.language.id]: {
-          languageId: resolved.language.id,
-          approachName: resolved.approach.name,
-          sourceFile: relativeSource,
-          entryFile,
-          promotedAt: now,
+      const updatedManifest = SubmissionManifestSchema.parse({
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        entries: {
+          ...previousManifest.entries,
+          [resolved.language.id]: {
+            languageId: resolved.language.id,
+            approachName: resolved.approach.name,
+            sourceFile: relativeSource,
+            entryFile,
+            promotedAt: now,
+          },
         },
-      },
-      updatedAt: now,
-    });
+        updatedAt: now,
+      });
 
-    try {
-      await this.storage.writeSubmissionManifest(subdirs.submissionsDir, updatedManifest);
-    } catch (error) {
-      await restoreSubmissionFile();
-      throw error;
-    }
+      const updatedLanguages = {
+        ...previousApproach.languages,
+        [resolved.language.id]: {
+          ...(langState ?? { entryFile, leetcodeAccepted: false }),
+          entryFile,
+          status: 'submitted' as const,
+        },
+      };
 
-    const updatedLanguages = {
-      ...previousApproach.languages,
-      [resolved.language.id]: {
-        ...(langState ?? { entryFile, leetcodeAccepted: false }),
-        entryFile,
-        status: 'submitted' as const,
-      },
-    };
+      const updatedApproach = ApproachMetadataSchema.parse({
+        ...previousApproach,
+        languages: updatedLanguages,
+        isSubmissionCandidate: true,
+        updatedAt: now,
+      });
 
-    const updatedApproach = ApproachMetadataSchema.parse({
-      ...previousApproach,
-      languages: updatedLanguages,
-      isSubmissionCandidate: true,
-      updatedAt: now,
-    });
+      const previousOwnerName = previousManifest.entries[resolved.language.id]?.approachName;
+      let previousOwnerRecord:
+        | {
+            readonly dir: string;
+            readonly previous: ApproachMetadata;
+            readonly updated: ApproachMetadata;
+          }
+        | undefined;
 
-    try {
-      await this.storage.writeApproach(resolved.approachDir, updatedApproach);
-    } catch (error) {
-      await restoreManifest();
-      await restoreSubmissionFile();
-      throw error;
-    }
+      if (previousOwnerName && previousOwnerName !== resolved.approach.name) {
+        const previousOwnerDir = resolveApproachDir(subdirs.approachesDir, previousOwnerName);
+        if (await pathExistsStrict(path.join(previousOwnerDir, APPROACH_FILE_NAME), this.lstatFn)) {
+          const previousOwner = await this.storage.readApproach(previousOwnerDir);
+          const stillOwnsAnotherLang = Object.values(updatedManifest.entries).some(
+            (entry) => entry.approachName === previousOwnerName && !entry.stale,
+          );
+          const prevLangEntry = previousOwner.languages[resolved.language.id];
+          const nextPrevLanguages = prevLangEntry
+            ? {
+                ...previousOwner.languages,
+                [resolved.language.id]: {
+                  ...prevLangEntry,
+                  status:
+                    prevLangEntry.status === 'submitted'
+                      ? revertSubmittedLanguageStatus(prevLangEntry)
+                      : prevLangEntry.status,
+                },
+              }
+            : previousOwner.languages;
 
-    // Clear submission candidate / submitted status on any displaced approach for this language.
-    const previousOwnerName = previousManifest.entries[resolved.language.id]?.approachName;
-    let displacedApproach: string | undefined;
-
-    if (previousOwnerName && previousOwnerName !== resolved.approach.name) {
-      const previousOwnerDir = resolveApproachDir(subdirs.approachesDir, previousOwnerName);
-      if (await pathExists(path.join(previousOwnerDir, APPROACH_FILE_NAME))) {
-        const previousOwner = await this.storage.readApproach(previousOwnerDir);
-        const stillOwnsAnotherLang = Object.values(updatedManifest.entries).some(
-          (entry) => entry.approachName === previousOwnerName && !entry.stale,
-        );
-        const prevLangEntry = previousOwner.languages[resolved.language.id];
-        const nextPrevLanguages = prevLangEntry
-          ? {
-              ...previousOwner.languages,
-              [resolved.language.id]: {
-                ...prevLangEntry,
-                status:
-                  prevLangEntry.status === 'submitted'
-                    ? revertSubmittedLanguageStatus(prevLangEntry)
-                    : prevLangEntry.status,
-              },
-            }
-          : previousOwner.languages;
-
-        const updatedPreviousOwner = ApproachMetadataSchema.parse({
-          ...previousOwner,
-          languages: nextPrevLanguages,
-          isSubmissionCandidate: stillOwnsAnotherLang,
-          updatedAt: now,
-        });
-
-        try {
-          await this.storage.writeApproach(previousOwnerDir, updatedPreviousOwner);
-          displacedApproach = previousOwnerName;
-        } catch (error) {
-          await this.storage.writeApproach(resolved.approachDir, previousApproach).catch(() => {});
-          await restoreManifest();
-          await restoreSubmissionFile();
-          throw error;
+          const updatedPreviousOwner = ApproachMetadataSchema.parse({
+            ...previousOwner,
+            languages: nextPrevLanguages,
+            isSubmissionCandidate: stillOwnsAnotherLang,
+            updatedAt: now,
+          });
+          previousOwnerRecord = {
+            dir: previousOwnerDir,
+            previous: previousOwner,
+            updated: updatedPreviousOwner,
+          };
         }
       }
-    }
 
-    return {
-      problemId: resolved.problem.id,
-      approachName: resolved.approach.name,
-      languageId: resolved.language.id,
-      sourceFilePath: resolved.filePath,
-      submissionFilePath,
-      overwritten: alreadyExists,
-      displacedApproach,
-    };
+      const submissionsDirExisted = await pathExistsStrict(subdirs.submissionsDir, this.lstatFn);
+      const submissionLangDirExisted = await pathExistsStrict(submissionLangDir, this.lstatFn);
+
+      let createdSubmissionsDir = false;
+      let createdSubmissionLangDir = false;
+      let submissionFileMutated = false;
+      let wroteManifest = false;
+      let wroteApproach = false;
+      let wrotePreviousOwner = false;
+      let displacedApproach: string | undefined;
+
+      try {
+        if (!submissionsDirExisted) {
+          createdSubmissionsDir = true;
+        }
+        if (!submissionLangDirExisted) {
+          createdSubmissionLangDir = true;
+        }
+        await this.ensureDirFn(submissionLangDir);
+
+        if (allowOverwrite) {
+          // Production atomicWriteText writes via temp sibling + rename; mark mutated before calling
+          // writeTextFileFn so rollback restores previousSubmissionContent if a writer mutates before failing.
+          submissionFileMutated = true;
+          await this.writeTextFileFn(submissionFilePath, sourceContent);
+        } else {
+          submissionFileMutated = true;
+          const created = await this.createFileExclusiveFn(submissionFilePath, sourceContent);
+          if (!created) {
+            submissionFileMutated = false;
+            throw new ConflictError(
+              `Refusing to overwrite existing submission file "${submissionFilePath}".`,
+            );
+          }
+        }
+
+        wroteManifest = true;
+        await this.storage.writeSubmissionManifest(subdirs.submissionsDir, updatedManifest);
+
+        wroteApproach = true;
+        await this.storage.writeApproach(resolved.approachDir, updatedApproach);
+
+        if (previousOwnerRecord) {
+          wrotePreviousOwner = true;
+          await this.storage.writeApproach(previousOwnerRecord.dir, previousOwnerRecord.updated);
+          displacedApproach = previousOwnerName;
+        }
+      } catch (error) {
+        const steps: RollbackStep[] = [];
+        if (wrotePreviousOwner && previousOwnerRecord) {
+          const ownerDir = previousOwnerRecord.dir;
+          const ownerPrev = previousOwnerRecord.previous;
+          steps.push({
+            step: 'restore displaced approach metadata',
+            resource: path.join(ownerDir, APPROACH_FILE_NAME),
+            run: () => this.storage.writeApproach(ownerDir, ownerPrev),
+          });
+        }
+        if (wroteApproach) {
+          steps.push({
+            step: 'restore promoted approach metadata',
+            resource: path.join(resolved.approachDir, APPROACH_FILE_NAME),
+            run: () => this.storage.writeApproach(resolved.approachDir, previousApproach),
+          });
+        }
+        if (wroteManifest) {
+          if (manifestExisted) {
+            steps.push({
+              step: 'restore submission manifest',
+              resource: manifestPath,
+              run: () => this.storage.writeSubmissionManifest(subdirs.submissionsDir, previousManifest),
+            });
+          } else {
+            steps.push({
+              step: 'remove created submission manifest',
+              resource: manifestPath,
+              run: () => removeIgnoringEnoent(this.removeFileFn, manifestPath),
+            });
+          }
+        }
+        if (submissionFileMutated) {
+          if (previousSubmissionContent !== null) {
+            const prevContent = previousSubmissionContent;
+            steps.push({
+              step: 'restore previous submission file',
+              resource: submissionFilePath,
+              run: () => this.writeTextFileFn(submissionFilePath, prevContent),
+            });
+          } else {
+            steps.push({
+              step: 'remove created submission file',
+              resource: submissionFilePath,
+              run: () => removeIgnoringEnoent(this.removeFileFn, submissionFilePath),
+            });
+          }
+        }
+        if (createdSubmissionLangDir) {
+          steps.push({
+            step: 'remove created submission language directory',
+            resource: submissionLangDir,
+            run: () => removeIgnoringEnoent(this.removeEmptyDirFn, submissionLangDir),
+          });
+        }
+        if (createdSubmissionsDir) {
+          steps.push({
+            step: 'remove created submissions directory',
+            resource: subdirs.submissionsDir,
+            run: () => removeIgnoringEnoent(this.removeEmptyDirFn, subdirs.submissionsDir),
+          });
+        }
+        if (steps.length > 0) {
+          await runRollback('Submission promotion', error, steps);
+        }
+        throw error;
+      }
+
+      return {
+        problemId: resolved.problem.id,
+        approachName: resolved.approach.name,
+        languageId: resolved.language.id,
+        sourceFilePath: resolved.filePath,
+        submissionFilePath,
+        overwritten: alreadyExists,
+        displacedApproach,
+      };
+    });
   }
 
   async listSubmissions(problemIdentifier: number | string): Promise<readonly SubmissionManifestEntry[]> {

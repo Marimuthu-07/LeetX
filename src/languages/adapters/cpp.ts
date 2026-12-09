@@ -147,6 +147,7 @@ export async function detectCppRuntime(
         ? `C++17 probe (${candidate}) timed out`
         : `${candidate} (${version ?? binPath}) failed C++17 compilation check`;
     } finally {
+      // Best-effort cleanup of ephemeral toolchain probe temp dir; never mask probe result.
       await rm(probeDir, { recursive: true, force: true }).catch(() => {});
     }
   }

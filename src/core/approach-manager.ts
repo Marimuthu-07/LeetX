@@ -1,8 +1,10 @@
-import { lstat, unlink } from 'node:fs/promises';
+import { lstat, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import {
   APPROACH_FILE_NAME,
   CURRENT_SCHEMA_VERSION,
+  PROBLEM_FILE_NAME,
+  STATE_FILE_NAME,
   SUBMISSION_MANIFEST_FILE_NAME,
 } from '../config/defaults.js';
 import {
@@ -17,7 +19,14 @@ import {
   resolveLanguageDescriptor,
   type LanguageDescriptor,
 } from '../languages/catalog.js';
-import { createFileExclusive, ensureDir, pathExists } from '../storage/atomic-fs.js';
+import {
+  createFileExclusive,
+  ensureDir,
+  pathExistsStrict,
+  removeIgnoringEnoent,
+  resolveRealLockKey,
+  withInProcessLock,
+} from '../storage/atomic-fs.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
 import {
   resolveApproachDir,
@@ -29,7 +38,9 @@ import {
   ApproachNotFoundError,
   ConflictError,
   LeetxError,
+  runRollback,
   UnsupportedLanguageError,
+  type RollbackStep,
 } from './errors.js';
 import type { ProblemManager } from './problem-manager.js';
 
@@ -123,16 +134,35 @@ export interface CompareApproachesReport {
 export class ApproachManager {
   private readonly storage: StorageBackend;
   private readonly problemManager: ProblemManager;
+  private readonly removeFile: (filePath: string) => Promise<void>;
+  private readonly ensureDirFn: (dirPath: string) => Promise<void>;
+  private readonly removeEmptyDirFn: (dirPath: string) => Promise<void>;
+  private readonly createFileExclusiveFn: (filePath: string, content: string) => Promise<boolean>;
+  private readonly lstatFn: (targetPath: string) => Promise<unknown>;
 
-  constructor(storage: StorageBackend, problemManager: ProblemManager) {
+  constructor(
+    storage: StorageBackend,
+    problemManager: ProblemManager,
+    options?: {
+      readonly removeFile?: ((filePath: string) => Promise<void>) | undefined;
+      readonly ensureDir?: ((dirPath: string) => Promise<void>) | undefined;
+      readonly removeEmptyDir?: ((dirPath: string) => Promise<void>) | undefined;
+      readonly createFileExclusive?: ((filePath: string, content: string) => Promise<boolean>) | undefined;
+      readonly lstat?: ((targetPath: string) => Promise<unknown>) | undefined;
+    },
+  ) {
     this.storage = storage;
     this.problemManager = problemManager;
+    this.removeFile = options?.removeFile ?? ((filePath) => unlink(filePath));
+    this.ensureDirFn = options?.ensureDir ?? ensureDir;
+    this.removeEmptyDirFn = options?.removeEmptyDir ?? ((dirPath) => rmdir(dirPath));
+    this.createFileExclusiveFn = options?.createFileExclusive ?? createFileExclusive;
+    this.lstatFn = options?.lstat ?? ((targetPath) => lstat(targetPath));
   }
 
   async addApproach(input: AddApproachInput): Promise<AddApproachResult> {
     const config = await this.storage.readConfig();
-    const state = await this.storage.readState();
-    const { problemDir, metadata: problem } = await this.problemManager.resolveProblem(
+    const { problemDir } = await this.problemManager.resolveProblem(
       input.problemIdentifier,
     );
 
@@ -144,190 +174,304 @@ export class ApproachManager {
     }
 
     const subdirs = resolveProblemSubdirs(problemDir, config.directories);
-    const approachDir = resolveApproachDir(subdirs.approachesDir, normalizedName);
-    const langDir = resolveApproachLanguageDir(
-      subdirs.approachesDir,
-      normalizedName,
-      descriptor.id,
-    );
-    const solutionFilePath = path.join(langDir, descriptor.defaultEntryFile);
-    const approachJsonPath = path.join(approachDir, APPROACH_FILE_NAME);
+    const lockKey = `approach:${await resolveRealLockKey(subdirs.approachesDir)}`;
 
-    const approachExists = await pathExists(approachJsonPath);
-    const now = new Date().toISOString();
+    return withInProcessLock(lockKey, async () => {
+      const state = await this.storage.readState();
+      const latestProblem = await this.storage.readProblem(problemDir);
+      const approachDir = resolveApproachDir(subdirs.approachesDir, normalizedName);
+      const langDir = resolveApproachLanguageDir(
+        subdirs.approachesDir,
+        normalizedName,
+        descriptor.id,
+      );
+      const solutionFilePath = path.join(langDir, descriptor.defaultEntryFile);
+      const approachJsonPath = path.join(approachDir, APPROACH_FILE_NAME);
 
-    if (approachExists) {
-      const existing = await this.storage.readApproach(approachDir);
-      if (existing.languages[descriptor.id]) {
-        throw new ConflictError(
-          `Solution for approach "${normalizedName}" in "${descriptor.id}" already exists at "${solutionFilePath}". Existing solutions are never overwritten.`,
-        );
-      }
+      const approachExists = await pathExistsStrict(approachJsonPath, this.lstatFn);
+      const now = new Date().toISOString();
 
-      await ensureDir(langDir);
-      const starter = renderStarterTemplateWithInfo(descriptor, {
-        problemId: problem.id,
-        problemTitle: problem.title,
-        approachName: normalizedName,
-        starterSnippet: problem.starterSnippets[descriptor.id],
-        signature: problem.signature,
-      });
+      if (approachExists) {
+        const existing = await this.storage.readApproach(approachDir);
+        if (existing.languages[descriptor.id]) {
+          throw new ConflictError(
+            `Solution for approach "${normalizedName}" in "${descriptor.id}" already exists at "${solutionFilePath}". Existing solutions are never overwritten.`,
+          );
+        }
 
-      const wrote = await createFileExclusive(solutionFilePath, starter.code);
-      if (!wrote) {
-        throw new ConflictError(
-          `Refusing to overwrite existing solution file "${solutionFilePath}".`,
-        );
-      }
+        const langDirExisted = await pathExistsStrict(langDir, this.lstatFn);
+        const solutionFileExisted = await pathExistsStrict(solutionFilePath, this.lstatFn);
+        const starter = renderStarterTemplateWithInfo(descriptor, {
+          problemId: latestProblem.id,
+          problemTitle: latestProblem.title,
+          approachName: normalizedName,
+          starterSnippet: latestProblem.starterSnippets[descriptor.id],
+          signature: latestProblem.signature,
+        });
 
-      const updatedApproach: ApproachMetadata = ApproachMetadataSchema.parse({
-        ...existing,
-        languages: {
-          ...existing.languages,
-          [descriptor.id]: {
-            entryFile: descriptor.defaultEntryFile,
-            status: 'stub',
-            leetcodeAccepted: false,
-          },
-        },
-        updatedAt: now,
-      });
+        let createdLangDir = false;
+        let createdSolutionFile = false;
+        let wroteApproach = false;
+        let wroteProblem = false;
+        let wroteState = false;
+        let updatedApproach!: ApproachMetadata;
+        let updatedProblem!: ProblemMetadata;
 
-      let updatedProblem: ProblemMetadata;
-      try {
-        await this.storage.writeApproach(approachDir, updatedApproach);
         try {
+          if (!langDirExisted) {
+            createdLangDir = true;
+          }
+          await this.ensureDirFn(langDir);
+
+          if (!solutionFileExisted) {
+            createdSolutionFile = true;
+          }
+          const wrote = await this.createFileExclusiveFn(solutionFilePath, starter.code);
+          if (!wrote) {
+            createdSolutionFile = false;
+            throw new ConflictError(
+              `Refusing to overwrite existing solution file "${solutionFilePath}".`,
+            );
+          }
+
+          updatedApproach = ApproachMetadataSchema.parse({
+            ...existing,
+            languages: {
+              ...existing.languages,
+              [descriptor.id]: {
+                entryFile: descriptor.defaultEntryFile,
+                status: 'stub',
+                leetcodeAccepted: false,
+              },
+            },
+            updatedAt: now,
+          });
+
+          wroteApproach = true;
+          await this.storage.writeApproach(approachDir, updatedApproach);
+
+          wroteProblem = true;
           updatedProblem = await this.syncProblemAfterApproachChange(
             problemDir,
-            problem,
+            latestProblem,
             normalizedName,
             Boolean(input.activate),
             now,
           );
-        } catch (error) {
-          await this.storage.writeApproach(approachDir, existing).catch(() => {});
-          throw error;
-        }
 
-        if (state.activeProblemId === problem.id) {
-          try {
+          if (state.activeProblemId === latestProblem.id) {
+            wroteState = true;
             await this.storage.writeState({
               ...state,
               activeApproach: updatedProblem.activeApproach,
               activeLanguage: descriptor.id,
               updatedAt: now,
             });
-          } catch (error) {
-            await this.storage.writeProblem(problemDir, problem).catch(() => {});
-            await this.storage.writeApproach(approachDir, existing).catch(() => {});
-            throw error;
           }
+        } catch (error) {
+          const steps: RollbackStep[] = [];
+          if (wroteState) {
+            steps.push({
+              step: 'restore workspace state',
+              resource: STATE_FILE_NAME,
+              run: () => this.storage.writeState(state),
+            });
+          }
+          if (wroteProblem) {
+            steps.push({
+              step: 'restore problem metadata',
+              resource: path.join(problemDir, PROBLEM_FILE_NAME),
+              run: () => this.storage.writeProblem(problemDir, latestProblem),
+            });
+          }
+          if (wroteApproach) {
+            steps.push({
+              step: 'restore approach metadata',
+              resource: approachJsonPath,
+              run: () => this.storage.writeApproach(approachDir, existing),
+            });
+          }
+          if (createdSolutionFile) {
+            steps.push({
+              step: 'remove created solution file',
+              resource: solutionFilePath,
+              run: () => removeIgnoringEnoent(this.removeFile, solutionFilePath),
+            });
+          }
+          if (createdLangDir) {
+            steps.push({
+              step: 'remove created approach language directory',
+              resource: langDir,
+              run: () => removeIgnoringEnoent(this.removeEmptyDirFn, langDir),
+            });
+          }
+          if (steps.length > 0) {
+            await runRollback('Approach addition', error, steps);
+          }
+          throw error;
         }
-      } catch (error) {
-        await unlink(solutionFilePath).catch(() => {});
-        throw error;
+
+        return {
+          createdApproach: false,
+          addedLanguage: descriptor.id,
+          approachDir,
+          solutionFilePath,
+          approach: updatedApproach,
+          problem: updatedProblem,
+          starterNote: starter.fallbackNote,
+        };
       }
 
-      return {
-        createdApproach: false,
-        addedLanguage: descriptor.id,
-        approachDir,
-        solutionFilePath,
-        approach: updatedApproach,
-        problem: updatedProblem,
-        starterNote: starter.fallbackNote,
-      };
-    }
+      const approachDirExisted = await pathExistsStrict(approachDir, this.lstatFn);
+      const langDirExisted = await pathExistsStrict(langDir, this.lstatFn);
+      const solutionFileExisted = await pathExistsStrict(solutionFilePath, this.lstatFn);
+      const starter = renderStarterTemplateWithInfo(descriptor, {
+        problemId: latestProblem.id,
+        problemTitle: latestProblem.title,
+        approachName: normalizedName,
+        starterSnippet: latestProblem.starterSnippets[descriptor.id],
+        signature: latestProblem.signature,
+      });
 
-    await ensureDir(langDir);
-    const starter = renderStarterTemplateWithInfo(descriptor, {
-      problemId: problem.id,
-      problemTitle: problem.title,
-      approachName: normalizedName,
-      starterSnippet: problem.starterSnippets[descriptor.id],
-      signature: problem.signature,
-    });
+      let createdApproachDir = false;
+      let createdLangDir = false;
+      let createdSolutionFile = false;
+      let wroteApproach = false;
+      let wroteProblem = false;
+      let wroteState = false;
+      let approach!: ApproachMetadata;
+      let updatedProblem!: ProblemMetadata;
 
-    const wrote = await createFileExclusive(solutionFilePath, starter.code);
-    if (!wrote) {
-      throw new ConflictError(
-        `Refusing to overwrite existing solution file "${solutionFilePath}".`,
-      );
-    }
-
-    const complexity =
-      input.timeComplexity || input.spaceComplexity
-        ? {
-            time: input.timeComplexity?.trim() || 'O(?)',
-            space: input.spaceComplexity?.trim() || 'O(?)',
-          }
-        : undefined;
-
-    const approach = ApproachMetadataSchema.parse({
-      schemaVersion: CURRENT_SCHEMA_VERSION,
-      name: normalizedName,
-      displayName: input.displayName?.trim() || input.name.trim(),
-      summary: input.summary?.trim() ?? '',
-      pattern: input.pattern?.trim() || undefined,
-      complexity,
-      languages: {
-        [descriptor.id]: {
-          entryFile: descriptor.defaultEntryFile,
-          status: 'stub',
-          leetcodeAccepted: false,
-        },
-      },
-      mistakes: [],
-      isSubmissionCandidate: false,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    let updatedProblem: ProblemMetadata;
-    try {
-      await this.storage.writeApproach(approachDir, approach);
       try {
-        const shouldActivate = input.activate ?? problem.activeApproach === null;
+        if (!approachDirExisted) {
+          createdApproachDir = true;
+        }
+        if (!langDirExisted) {
+          createdLangDir = true;
+        }
+        await this.ensureDirFn(langDir);
+
+        if (!solutionFileExisted) {
+          createdSolutionFile = true;
+        }
+        const wrote = await this.createFileExclusiveFn(solutionFilePath, starter.code);
+        if (!wrote) {
+          createdSolutionFile = false;
+          throw new ConflictError(
+            `Refusing to overwrite existing solution file "${solutionFilePath}".`,
+          );
+        }
+
+        const complexity =
+          input.timeComplexity || input.spaceComplexity
+            ? {
+                time: input.timeComplexity?.trim() || 'O(?)',
+                space: input.spaceComplexity?.trim() || 'O(?)',
+              }
+            : undefined;
+
+        approach = ApproachMetadataSchema.parse({
+          schemaVersion: CURRENT_SCHEMA_VERSION,
+          name: normalizedName,
+          displayName: input.displayName?.trim() || input.name.trim(),
+          summary: input.summary?.trim() ?? '',
+          pattern: input.pattern?.trim() || undefined,
+          complexity,
+          languages: {
+            [descriptor.id]: {
+              entryFile: descriptor.defaultEntryFile,
+              status: 'stub',
+              leetcodeAccepted: false,
+            },
+          },
+          mistakes: [],
+          isSubmissionCandidate: false,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        wroteApproach = true;
+        await this.storage.writeApproach(approachDir, approach);
+
+        const shouldActivate = input.activate ?? latestProblem.activeApproach === null;
+        wroteProblem = true;
         updatedProblem = await this.syncProblemAfterApproachChange(
           problemDir,
-          problem,
+          latestProblem,
           normalizedName,
           shouldActivate,
           now,
         );
-      } catch (error) {
-        await unlink(approachJsonPath).catch(() => {});
-        throw error;
-      }
 
-      if (state.activeProblemId === problem.id) {
-        try {
+        if (state.activeProblemId === latestProblem.id) {
+          wroteState = true;
           await this.storage.writeState({
             ...state,
             activeApproach: updatedProblem.activeApproach,
             activeLanguage: descriptor.id,
             updatedAt: now,
           });
-        } catch (error) {
-          await this.storage.writeProblem(problemDir, problem).catch(() => {});
-          await unlink(approachJsonPath).catch(() => {});
-          throw error;
         }
+      } catch (error) {
+        const steps: RollbackStep[] = [];
+        if (wroteState) {
+          steps.push({
+            step: 'restore workspace state',
+            resource: STATE_FILE_NAME,
+            run: () => this.storage.writeState(state),
+          });
+        }
+        if (wroteProblem) {
+          steps.push({
+            step: 'restore problem metadata',
+            resource: path.join(problemDir, PROBLEM_FILE_NAME),
+            run: () => this.storage.writeProblem(problemDir, latestProblem),
+          });
+        }
+        if (wroteApproach) {
+          steps.push({
+            step: 'remove created approach metadata',
+            resource: approachJsonPath,
+            run: () => removeIgnoringEnoent(this.removeFile, approachJsonPath),
+          });
+        }
+        if (createdSolutionFile) {
+          steps.push({
+            step: 'remove created solution file',
+            resource: solutionFilePath,
+            run: () => removeIgnoringEnoent(this.removeFile, solutionFilePath),
+          });
+        }
+        if (createdLangDir) {
+          steps.push({
+            step: 'remove created approach language directory',
+            resource: langDir,
+            run: () => removeIgnoringEnoent(this.removeEmptyDirFn, langDir),
+          });
+        }
+        if (createdApproachDir) {
+          steps.push({
+            step: 'remove created approach directory',
+            resource: approachDir,
+            run: () => removeIgnoringEnoent(this.removeEmptyDirFn, approachDir),
+          });
+        }
+        if (steps.length > 0) {
+          await runRollback('Approach addition', error, steps);
+        }
+        throw error;
       }
-    } catch (error) {
-      await unlink(solutionFilePath).catch(() => {});
-      throw error;
-    }
 
-    return {
-      createdApproach: true,
-      addedLanguage: descriptor.id,
-      approachDir,
-      solutionFilePath,
-      approach,
-      problem: updatedProblem,
-      starterNote: starter.fallbackNote,
-    };
+      return {
+        createdApproach: true,
+        addedLanguage: descriptor.id,
+        approachDir,
+        solutionFilePath,
+        approach,
+        problem: updatedProblem,
+        starterNote: starter.fallbackNote,
+      };
+    });
   }
 
   async listApproaches(problemIdentifier: number | string): Promise<{
@@ -357,126 +501,155 @@ export class ApproachManager {
     approachName: string,
   ): Promise<RemoveApproachResult> {
     const config = await this.storage.readConfig();
-    const state = await this.storage.readState();
-    const { problemDir, metadata: problem } = await this.problemManager.resolveProblem(
+    const { problemDir } = await this.problemManager.resolveProblem(
       problemIdentifier,
     );
     const validatedName = validateApproachName(approachName);
     const subdirs = resolveProblemSubdirs(problemDir, config.directories);
-    const approachDir = resolveApproachDir(subdirs.approachesDir, validatedName);
+    const lockKey = `approach:${await resolveRealLockKey(subdirs.approachesDir)}`;
 
-    let targetStat;
-    try {
-      targetStat = await lstat(approachDir);
-    } catch (error) {
-      const err = error as NodeJS.ErrnoException;
-      if (err.code === 'ENOENT') {
+    return withInProcessLock(lockKey, async () => {
+      const state = await this.storage.readState();
+      const problem = await this.storage.readProblem(problemDir);
+      const approachDir = resolveApproachDir(subdirs.approachesDir, validatedName);
+
+      let targetStat;
+      try {
+        targetStat = await lstat(approachDir);
+      } catch (error) {
+        const err = error as NodeJS.ErrnoException;
+        if (err.code === 'ENOENT') {
+          throw new ApproachNotFoundError(problem.id, validatedName);
+        }
+        throw error;
+      }
+
+      if (targetStat.isSymbolicLink()) {
+        throw new LeetxError(
+          'UNSAFE_PATH',
+          `Refusing to remove symlinked approach directory "${approachDir}".`,
+        );
+      }
+
+      if (!(await pathExistsStrict(path.join(approachDir, APPROACH_FILE_NAME), this.lstatFn))) {
         throw new ApproachNotFoundError(problem.id, validatedName);
       }
-      throw error;
-    }
 
-    if (targetStat.isSymbolicLink()) {
-      throw new LeetxError(
-        'UNSAFE_PATH',
-        `Refusing to remove symlinked approach directory "${approachDir}".`,
-      );
-    }
+      const existingApproaches = await this.storage.listApproaches(subdirs.approachesDir);
+      const remaining = existingApproaches.filter((a) => a.metadata.name !== validatedName);
+      const now = new Date().toISOString();
+      const nextActive =
+        problem.activeApproach === validatedName
+          ? (remaining[0]?.metadata.name ?? null)
+          : problem.activeApproach;
 
-    if (!(await pathExists(path.join(approachDir, APPROACH_FILE_NAME)))) {
-      throw new ApproachNotFoundError(problem.id, validatedName);
-    }
+      const updatedProblem: ProblemMetadata = {
+        ...problem,
+        activeApproach: nextActive,
+        updatedAt: now,
+      };
 
-    const existingApproaches = await this.storage.listApproaches(subdirs.approachesDir);
-    const remaining = existingApproaches.filter((a) => a.metadata.name !== validatedName);
-    const now = new Date().toISOString();
-    const nextActive =
-      problem.activeApproach === validatedName
-        ? (remaining[0]?.metadata.name ?? null)
-        : problem.activeApproach;
+      const shouldUpdateState =
+        state.activeProblemId === problem.id && state.activeApproach === validatedName;
 
-    const updatedProblem: ProblemMetadata = {
-      ...problem,
-      activeApproach: nextActive,
-      updatedAt: now,
-    };
+      const previousManifest = await this.storage.readSubmissionManifest(subdirs.submissionsDir);
+      const staleSubmissionLanguages: string[] = [];
+      const updatedEntries: Record<string, SubmissionManifestEntry> = {};
 
-    const shouldUpdateState =
-      state.activeProblemId === problem.id && state.activeApproach === validatedName;
-
-    const previousManifest = await this.storage.readSubmissionManifest(subdirs.submissionsDir);
-    const staleSubmissionLanguages: string[] = [];
-    const updatedEntries: Record<string, SubmissionManifestEntry> = {};
-
-    for (const [langId, entry] of Object.entries(previousManifest.entries)) {
-      if (entry.approachName === validatedName && !entry.stale) {
-        staleSubmissionLanguages.push(langId);
-        updatedEntries[langId] = {
-          ...entry,
-          stale: true,
-          staleReason: `Source approach "${validatedName}" was removed.`,
-        };
-      } else {
-        updatedEntries[langId] = entry;
-      }
-    }
-
-    const shouldUpdateManifest = staleSubmissionLanguages.length > 0;
-    const updatedManifest = SubmissionManifestSchema.parse({
-      ...previousManifest,
-      entries: updatedEntries,
-      updatedAt: now,
-    });
-
-    // Update metadata before recursive deletion so any deletion failure rolls back cleanly
-    // without leaving dangling activeApproach references or unflagged stale manifests.
-    await this.storage.writeProblem(problemDir, updatedProblem);
-
-    if (shouldUpdateState) {
-      try {
-        await this.storage.writeState({
-          ...state,
-          activeApproach: nextActive,
-          updatedAt: now,
-        });
-      } catch (error) {
-        await this.storage.writeProblem(problemDir, problem).catch(() => {});
-        throw error;
-      }
-    }
-
-    if (shouldUpdateManifest) {
-      try {
-        await this.storage.writeSubmissionManifest(subdirs.submissionsDir, updatedManifest);
-      } catch (error) {
-        if (shouldUpdateState) {
-          await this.storage.writeState(state).catch(() => {});
+      for (const [langId, entry] of Object.entries(previousManifest.entries)) {
+        if (entry.approachName === validatedName && !entry.stale) {
+          staleSubmissionLanguages.push(langId);
+          updatedEntries[langId] = {
+            ...entry,
+            stale: true,
+            staleReason: `Source approach "${validatedName}" was removed.`,
+          };
+        } else {
+          updatedEntries[langId] = entry;
         }
-        await this.storage.writeProblem(problemDir, problem).catch(() => {});
-        throw error;
       }
-    }
 
-    try {
-      await this.storage.removeApproachDir(subdirs.approachesDir, validatedName);
-    } catch (error) {
-      if (shouldUpdateManifest) {
-        await this.storage
-          .writeSubmissionManifest(subdirs.submissionsDir, previousManifest)
-          .catch(() => {});
-      }
-      if (shouldUpdateState) {
-        await this.storage.writeState(state).catch(() => {});
-      }
-      await this.storage.writeProblem(problemDir, problem).catch(() => {});
-      throw error;
-    }
+      const shouldUpdateManifest = staleSubmissionLanguages.length > 0;
+      const updatedManifest = SubmissionManifestSchema.parse({
+        ...previousManifest,
+        entries: updatedEntries,
+        updatedAt: now,
+      });
 
-    return {
-      removedName: validatedName,
-      nextActiveApproach: nextActive,
-      staleSubmissionLanguages,
-    };
+      // Stage approach directory first so any metadata failure can restore both metadata and files.
+      const stagedDir = await this.storage.stageApproachDir(subdirs.approachesDir, validatedName);
+
+      let wroteProblem = false;
+      let wroteState = false;
+      let wroteManifest = false;
+
+      try {
+        wroteProblem = true;
+        await this.storage.writeProblem(problemDir, updatedProblem);
+
+        if (shouldUpdateState) {
+          wroteState = true;
+          await this.storage.writeState({
+            ...state,
+            activeApproach: nextActive,
+            updatedAt: now,
+          });
+        }
+
+        if (shouldUpdateManifest) {
+          wroteManifest = true;
+          await this.storage.writeSubmissionManifest(subdirs.submissionsDir, updatedManifest);
+        }
+      } catch (error) {
+        const steps: RollbackStep[] = [];
+        if (wroteManifest) {
+          steps.push({
+            step: 'restore submission manifest',
+            resource: path.join(subdirs.submissionsDir, SUBMISSION_MANIFEST_FILE_NAME),
+            run: () => this.storage.writeSubmissionManifest(subdirs.submissionsDir, previousManifest),
+          });
+        }
+        if (wroteState) {
+          steps.push({
+            step: 'restore workspace state',
+            resource: STATE_FILE_NAME,
+            run: () => this.storage.writeState(state),
+          });
+        }
+        if (wroteProblem) {
+          steps.push({
+            step: 'restore problem metadata',
+            resource: path.join(problemDir, PROBLEM_FILE_NAME),
+            run: () => this.storage.writeProblem(problemDir, problem),
+          });
+        }
+        steps.push({
+          step: 'restore staged approach directory',
+          resource: stagedDir,
+          run: () =>
+            this.storage.restoreStagedApproachDir(subdirs.approachesDir, validatedName, stagedDir),
+        });
+        await runRollback('Approach removal', error, steps);
+      }
+
+      try {
+        await this.storage.removeStagedApproachDir(subdirs.approachesDir, stagedDir);
+      } catch (cleanupError) {
+        const detail = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        throw new LeetxError(
+          'STAGED_CLEANUP_FAILED',
+          `Removed approach "${validatedName}" metadata, but failed to delete staged directory "${stagedDir}": ${detail}. Recover or remove "${stagedDir}" manually.`,
+          1,
+          cleanupError,
+        );
+      }
+
+      return {
+        removedName: validatedName,
+        nextActiveApproach: nextActive,
+        staleSubmissionLanguages,
+      };
+    });
   }
 
   /**
@@ -528,9 +701,7 @@ export class ApproachManager {
 
     const approachName = validateApproachName(rawApproach);
     const approachDir = resolveApproachDir(subdirs.approachesDir, approachName);
-    if (!(await pathExists(path.join(approachDir, APPROACH_FILE_NAME)))) {
-      throw new ApproachNotFoundError(problem.id, approachName);
-    }
+    const approachJsonPath = path.join(approachDir, APPROACH_FILE_NAME);
 
     const rawLang = input.language ?? state.activeLanguage ?? config.defaultLanguage;
     const descriptor = resolveLanguageDescriptor(rawLang);
@@ -538,69 +709,150 @@ export class ApproachManager {
       throw new UnsupportedLanguageError(rawLang);
     }
 
-    let approach = await this.storage.readApproach(approachDir);
-    const existingLangState = approach.languages[descriptor.id];
     const langDir = resolveApproachLanguageDir(subdirs.approachesDir, approachName, descriptor.id);
-    const entryFile = existingLangState?.entryFile ?? descriptor.defaultEntryFile;
-    const filePath = path.join(langDir, entryFile);
 
-    let created = false;
-    let starterNote: string | undefined;
-    const now = new Date().toISOString();
+    if (!input.createLanguageIfMissing) {
+      if (!(await pathExistsStrict(approachJsonPath, this.lstatFn))) {
+        throw new ApproachNotFoundError(problem.id, approachName);
+      }
 
-    if (!existingLangState || !(await pathExists(filePath))) {
-      if (!input.createLanguageIfMissing) {
+      const approach = await this.storage.readApproach(approachDir);
+      const existingLangState = approach.languages[descriptor.id];
+      const entryFile = existingLangState?.entryFile ?? descriptor.defaultEntryFile;
+      const filePath = path.join(langDir, entryFile);
+
+      if (!existingLangState || !(await pathExistsStrict(filePath, this.lstatFn))) {
         throw new ConflictError(
           `Language "${descriptor.id}" has not been added to approach "${approachName}" for problem #${problem.id}. Run "leetx approach ${problem.id} add --name ${approachName} --lang ${descriptor.id}".`,
         );
       }
 
-      await ensureDir(langDir);
-      const starter = renderStarterTemplateWithInfo(descriptor, {
-        problemId: problem.id,
-        problemTitle: problem.title,
-        approachName,
-        starterSnippet: problem.starterSnippets[descriptor.id],
-        signature: problem.signature,
-      });
-      starterNote = starter.fallbackNote;
-      created = await createFileExclusive(filePath, starter.code);
-
-      if (!existingLangState) {
-        const updatedApproach = ApproachMetadataSchema.parse({
-          ...approach,
-          languages: {
-            ...approach.languages,
-            [descriptor.id]: {
-              entryFile,
-              status: 'stub',
-              leetcodeAccepted: false,
-            },
-          },
-          updatedAt: now,
-        });
-        try {
-          await this.storage.writeApproach(approachDir, updatedApproach);
-          approach = updatedApproach;
-        } catch (error) {
-          if (created) {
-            await unlink(filePath).catch(() => {});
-          }
-          throw error;
-        }
-      }
+      return {
+        problemDir,
+        problem,
+        approachDir,
+        approach,
+        language: descriptor,
+        filePath,
+        created: false,
+        starterNote: undefined,
+      };
     }
 
-    return {
-      problemDir,
-      problem,
-      approachDir,
-      approach,
-      language: descriptor,
-      filePath,
-      created,
-      starterNote,
-    };
+    const lockKey = `approach:${await resolveRealLockKey(subdirs.approachesDir)}`;
+    return withInProcessLock(lockKey, async () => {
+      if (!(await pathExistsStrict(approachJsonPath, this.lstatFn))) {
+        throw new ApproachNotFoundError(problem.id, approachName);
+      }
+
+      const originalApproach = await this.storage.readApproach(approachDir);
+      const lockedLangState = originalApproach.languages[descriptor.id];
+      const lockedEntryFile = lockedLangState?.entryFile ?? descriptor.defaultEntryFile;
+      const lockedFilePath = path.join(langDir, lockedEntryFile);
+
+      const fileExistsAlready = await pathExistsStrict(lockedFilePath, this.lstatFn);
+      if (lockedLangState && fileExistsAlready) {
+        return {
+          problemDir,
+          problem,
+          approachDir,
+          approach: originalApproach,
+          language: descriptor,
+          filePath: lockedFilePath,
+          created: false,
+          starterNote: undefined,
+        };
+      }
+
+      const langDirExisted = await pathExistsStrict(langDir, this.lstatFn);
+      const now = new Date().toISOString();
+      let createdLangDir = false;
+      let createdSolutionFile = false;
+      let wroteApproach = false;
+      let finalApproach = originalApproach;
+      let created = false;
+      let starterNote: string | undefined;
+
+      try {
+        if (!langDirExisted) {
+          createdLangDir = true;
+        }
+        await this.ensureDirFn(langDir);
+
+        const starter = renderStarterTemplateWithInfo(descriptor, {
+          problemId: problem.id,
+          problemTitle: problem.title,
+          approachName,
+          starterSnippet: problem.starterSnippets[descriptor.id],
+          signature: problem.signature,
+        });
+        starterNote = starter.fallbackNote;
+
+        if (!fileExistsAlready) {
+          createdSolutionFile = true;
+        }
+        created = await this.createFileExclusiveFn(lockedFilePath, starter.code);
+        if (!created) {
+          createdSolutionFile = false;
+        }
+
+        if (!lockedLangState) {
+          const updatedApproach = ApproachMetadataSchema.parse({
+            ...originalApproach,
+            languages: {
+              ...originalApproach.languages,
+              [descriptor.id]: {
+                entryFile: lockedEntryFile,
+                status: 'stub',
+                leetcodeAccepted: false,
+              },
+            },
+            updatedAt: now,
+          });
+          wroteApproach = true;
+          await this.storage.writeApproach(approachDir, updatedApproach);
+          finalApproach = updatedApproach;
+        }
+      } catch (error) {
+        const steps: RollbackStep[] = [];
+        if (wroteApproach) {
+          steps.push({
+            step: 'restore approach metadata',
+            resource: approachJsonPath,
+            run: () => this.storage.writeApproach(approachDir, originalApproach),
+          });
+        }
+        if (createdSolutionFile) {
+          steps.push({
+            step: 'remove created solution file',
+            resource: lockedFilePath,
+            run: () => removeIgnoringEnoent(this.removeFile, lockedFilePath),
+          });
+        }
+        if (createdLangDir) {
+          steps.push({
+            step: 'remove created approach language directory',
+            resource: langDir,
+            run: () => removeIgnoringEnoent(this.removeEmptyDirFn, langDir),
+          });
+        }
+        if (steps.length > 0) {
+          await runRollback('Solution file resolution', error, steps);
+        }
+        throw error;
+      }
+
+      return {
+        problemDir,
+        problem,
+        approachDir,
+        approach: finalApproach,
+        language: descriptor,
+        filePath: lockedFilePath,
+        created,
+        starterNote,
+      };
+    });
   }
 
   /**

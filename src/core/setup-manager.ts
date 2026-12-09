@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readdir, realpath, rm } from 'node:fs/promises';
+import { readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import {
   CURRENT_SCHEMA_VERSION,
@@ -20,7 +20,7 @@ import {
   type ParsedSetupProblem,
   type ParseSetupPasteInput,
 } from '../providers/paste-parser.js';
-import { pathExists } from '../storage/atomic-fs.js';
+import { pathExists, resolveRealLockKey } from '../storage/atomic-fs.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
 import {
   formatValidatedProblemDirName,
@@ -118,17 +118,8 @@ export function computeExamplesFingerprint(suite: TestSuiteFile): string {
 // does not serialize across separate OS processes, where stale-plan checks detect external writes).
 const workspaceLocks = new Map<string, Promise<void>>();
 
-async function resolveWorkspaceLockKey(workspaceRoot: string): Promise<string> {
-  const resolved = path.resolve(workspaceRoot);
-  try {
-    return await realpath(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
 async function withWorkspaceLock<T>(workspaceRoot: string, fn: () => Promise<T>): Promise<T> {
-  const key = await resolveWorkspaceLockKey(workspaceRoot);
+  const key = await resolveRealLockKey(workspaceRoot);
   const previous = workspaceLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const current = new Promise<void>((resolve) => {

@@ -32,7 +32,7 @@ import {
   resolveProblemSubdirs,
   validateProblemSlugInput,
 } from '../utils/paths.js';
-import { ConflictError, ProblemNotFoundError } from './errors.js';
+import { ConflictError, ProblemNotFoundError, runRollback } from './errors.js';
 
 export interface PickProblemInput {
   readonly id: number;
@@ -90,10 +90,22 @@ export interface WorkspaceStatusSummary {
 export class ProblemManager {
   private readonly workspaceRoot: string;
   private readonly storage: StorageBackend;
+  private readonly removeDir: (dirPath: string) => Promise<void>;
+  private readonly resolveSubdirs: typeof resolveProblemSubdirs;
 
-  constructor(workspaceRoot: string, storage: StorageBackend) {
+  constructor(
+    workspaceRoot: string,
+    storage: StorageBackend,
+    options?: {
+      readonly removeDir?: ((dirPath: string) => Promise<void>) | undefined;
+      readonly resolveSubdirs?: typeof resolveProblemSubdirs | undefined;
+    },
+  ) {
     this.workspaceRoot = path.resolve(workspaceRoot);
     this.storage = storage;
+    this.removeDir =
+      options?.removeDir ?? ((dirPath) => rm(dirPath, { recursive: true, force: true }));
+    this.resolveSubdirs = options?.resolveSubdirs ?? resolveProblemSubdirs;
   }
 
   async resolveProblem(identifier: number | string): Promise<StoredProblemRecord> {
@@ -209,10 +221,10 @@ export class ProblemManager {
       );
     }
 
-    const subdirs = resolveProblemSubdirs(problemDir, config.directories);
     const filesCreated: string[] = [];
 
     try {
+      const subdirs = this.resolveSubdirs(problemDir, config.directories);
       await ensureDir(subdirs.approachesDir);
       await ensureDir(subdirs.submissionsDir);
       await ensureDir(subdirs.testsDir);
@@ -244,8 +256,13 @@ export class ProblemManager {
       });
     } catch (error) {
       // Safe rollback of newly created directory since createDirExclusive proved it did not exist.
-      await rm(problemDir, { recursive: true, force: true }).catch(() => {});
-      throw error;
+      await runRollback('Problem creation', error, [
+        {
+          step: 'remove created problem directory',
+          resource: problemDir,
+          run: () => this.removeDir(problemDir),
+        },
+      ]);
     }
 
     return {

@@ -38,7 +38,13 @@ export interface StorageBackend {
   listApproaches(approachesRootDir: string): Promise<readonly StoredApproachRecord[]>;
   readApproach(approachDir: string): Promise<ApproachMetadata>;
   writeApproach(approachDir: string, metadata: ApproachMetadata): Promise<void>;
-  removeApproachDir(approachesRootDir: string, approachName: string): Promise<void>;
+  stageApproachDir(approachesRootDir: string, approachName: string): Promise<string>;
+  restoreStagedApproachDir(
+    approachesRootDir: string,
+    approachName: string,
+    stagedDir: string,
+  ): Promise<void>;
+  removeStagedApproachDir(approachesRootDir: string, stagedDir: string): Promise<void>;
 
   readSubmissionManifest(submissionsDir: string): Promise<SubmissionManifest>;
   writeSubmissionManifest(submissionsDir: string, manifest: SubmissionManifest): Promise<void>;

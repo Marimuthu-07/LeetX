@@ -175,4 +175,88 @@ describe('atomic-fs and JsonStorageBackend', () => {
     expect(await storage.isInitialized()).toBe(false);
     await expect(storage.readConfig()).rejects.toThrow(WorkspaceNotInitializedError);
   });
+
+  it('rejects with original stat error, closes handle once, and does not unlink when handle.stat() fails in createFileExclusive', async () => {
+    const statErr = new Error('Injected EIO on fstat');
+    const closeSpy = vi.fn(async () => {});
+    const unlinkSpy = vi.fn(async () => {});
+    const writeSpy = vi.fn(async () => {});
+
+    const ops: ExclusiveFileOps = {
+      ensureParentDir: async () => {},
+      openExclusive: async () => ({
+        stat: async () => {
+          throw statErr;
+        },
+        writeFile: writeSpy,
+        close: closeSpy,
+      }),
+      lstatPath: async () => ({ dev: 1, ino: 1, isSymbolicLink: () => false }),
+      unlinkPath: unlinkSpy,
+    };
+
+    await expect(createFileExclusive('/tmp/does-not-matter.txt', 'data', ops)).rejects.toBe(
+      statErr,
+    );
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(unlinkSpy).not.toHaveBeenCalled();
+    expect(writeSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects with original close error and does not unlink when write succeeds but handle.close() fails in createFileExclusive', async () => {
+    const closeErr = new Error('Injected EIO on close');
+    const closeSpy = vi.fn(async () => {
+      throw closeErr;
+    });
+    const unlinkSpy = vi.fn(async () => {});
+    const writeSpy = vi.fn(async () => {});
+
+    const ops: ExclusiveFileOps = {
+      ensureParentDir: async () => {},
+      openExclusive: async () => ({
+        stat: async () => ({ dev: 10, ino: 999 }),
+        writeFile: writeSpy,
+        close: closeSpy,
+      }),
+      lstatPath: async () => ({ dev: 10, ino: 999, isSymbolicLink: () => false }),
+      unlinkPath: unlinkSpy,
+    };
+
+    await expect(createFileExclusive('/tmp/does-not-matter.txt', 'data', ops)).rejects.toBe(
+      closeErr,
+    );
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(unlinkSpy).not.toHaveBeenCalled();
+  });
+
+  it('preserves original stat error when both handle.stat() and handle.close() fail in createFileExclusive', async () => {
+    const statErr = new Error('Injected EIO on fstat');
+    const closeErr = new Error('Injected EIO on close');
+    const closeSpy = vi.fn(async () => {
+      throw closeErr;
+    });
+    const unlinkSpy = vi.fn(async () => {});
+    const writeSpy = vi.fn(async () => {});
+
+    const ops: ExclusiveFileOps = {
+      ensureParentDir: async () => {},
+      openExclusive: async () => ({
+        stat: async () => {
+          throw statErr;
+        },
+        writeFile: writeSpy,
+        close: closeSpy,
+      }),
+      lstatPath: async () => ({ dev: 10, ino: 999, isSymbolicLink: () => false }),
+      unlinkPath: unlinkSpy,
+    };
+
+    await expect(createFileExclusive('/tmp/does-not-matter.txt', 'data', ops)).rejects.toBe(
+      statErr,
+    );
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(unlinkSpy).not.toHaveBeenCalled();
+    expect(writeSpy).not.toHaveBeenCalled();
+  });
 });

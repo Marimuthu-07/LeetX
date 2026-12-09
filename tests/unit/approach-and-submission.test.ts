@@ -238,18 +238,21 @@ describe('ApproachManager & SubmissionManager', () => {
     await writeFile(secretFile, 'do not delete', 'utf8');
 
     // Direct storage traversal attempts must fail without touching outsideDir
-    await expect(storage.removeApproachDir(approachesRoot, '../outside-secret')).rejects.toThrow(
+    await expect(storage.stageApproachDir(approachesRoot, '../outside-secret')).rejects.toThrow(
       LeetxError,
     );
-    await expect(storage.removeApproachDir(approachesRoot, '..')).rejects.toThrow(LeetxError);
-    await expect(storage.removeApproachDir(approachesRoot, 'a/b')).rejects.toThrow(LeetxError);
+    await expect(storage.stageApproachDir(approachesRoot, '..')).rejects.toThrow(LeetxError);
+    await expect(storage.stageApproachDir(approachesRoot, 'a/b')).rejects.toThrow(LeetxError);
+    await expect(
+      storage.removeStagedApproachDir(approachesRoot, path.join(approachesRoot, '../outside-secret')),
+    ).rejects.toThrow(LeetxError);
     expect(await readFile(secretFile, 'utf8')).toBe('do not delete');
 
     // Symlinked approach directory must be rejected by both storage and ApproachManager
     const symlinkApproachDir = path.join(approachesRoot, 'evil-link');
     await symlink(outsideDir, symlinkApproachDir);
 
-    await expect(storage.removeApproachDir(approachesRoot, 'evil-link')).rejects.toThrow(LeetxError);
+    await expect(storage.stageApproachDir(approachesRoot, 'evil-link')).rejects.toThrow(LeetxError);
     await expect(approaches.removeApproach(1, 'evil-link')).rejects.toThrow(LeetxError);
     expect(await readFile(secretFile, 'utf8')).toBe('do not delete');
 
@@ -271,9 +274,9 @@ describe('ApproachManager & SubmissionManager', () => {
       activate: true,
     });
 
-    // Simulate failure in removeApproachDir after metadata updates
+    // Simulate failure when staging approach directory for deletion
     const spyDelete = vi
-      .spyOn(storage, 'removeApproachDir')
+      .spyOn(storage, 'stageApproachDir')
       .mockRejectedValueOnce(new Error('Simulated deletion failure'));
 
     await expect(approaches.removeApproach(1, 'hashmap')).rejects.toThrow(

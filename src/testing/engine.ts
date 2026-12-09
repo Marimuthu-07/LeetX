@@ -158,6 +158,7 @@ export class ExecutionEngine {
       const shouldPreserve =
         completedCallback && failed && Boolean(options.keepTempOnFailure) && !abortedBySignal;
       if (!shouldPreserve) {
+        // Best-effort cleanup of ephemeral runner temp dir; never mask primary execution error.
         await rm(tempDir, { recursive: true, force: true }).catch(() => {});
       }
     }

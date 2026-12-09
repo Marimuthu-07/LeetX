@@ -1,4 +1,5 @@
-import { lstat, readdir, realpath, rm } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { lstat, mkdir, readdir, realpath, rename, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -28,9 +29,24 @@ import {
   type WorkspaceConfig,
   type WorkspaceState,
 } from '../config/schema.js';
-import { LeetxError, WorkspaceNotInitializedError } from '../core/errors.js';
+import {
+  ConflictError,
+  LeetxError,
+  runRollback,
+  StagedContainerCleanupError,
+  WorkspaceNotInitializedError,
+} from '../core/errors.js';
 import { getConfigPath, getLanguagesPath, getStatePath } from '../utils/paths.js';
-import { atomicWriteJson, pathExists, readValidatedJson } from './atomic-fs.js';
+import {
+  atomicWriteJson,
+  isEnoentError,
+  pathExists,
+  pathExistsStrict,
+  readValidatedJson,
+  removeIgnoringEnoent,
+  resolveRealLockKey,
+  withInProcessLock,
+} from './atomic-fs.js';
 import type {
   StorageBackend,
   StoredApproachRecord,
@@ -39,13 +55,29 @@ import type {
 
 const TestResultsArraySchema = z.array(TestRunRecordSchema);
 
+const STAGED_APPROACH_DIR_REGEX = /^\.staging-([a-z0-9]+(?:-[a-z0-9]+)*)-([0-9a-f]{32})$/;
+
 export class JsonStorageBackend implements StorageBackend {
   readonly backendName = 'json';
   readonly schemaVersion = CURRENT_SCHEMA_VERSION;
   readonly workspaceRoot: string;
+  private readonly generateStagingToken: () => string;
+  private readonly renameDirFn: (oldPath: string, newPath: string) => Promise<void>;
+  private readonly removeEmptyDirFn: (dirPath: string) => Promise<void>;
 
-  constructor(workspaceRoot: string) {
+  constructor(
+    workspaceRoot: string,
+    options?: {
+      readonly generateStagingToken?: (() => string) | undefined;
+      readonly renameDir?: ((oldPath: string, newPath: string) => Promise<void>) | undefined;
+      readonly removeEmptyDir?: ((dirPath: string) => Promise<void>) | undefined;
+    },
+  ) {
     this.workspaceRoot = path.resolve(workspaceRoot);
+    this.generateStagingToken =
+      options?.generateStagingToken ?? (() => randomBytes(16).toString('hex'));
+    this.renameDirFn = options?.renameDir ?? rename;
+    this.removeEmptyDirFn = options?.removeEmptyDir ?? ((dirPath) => rmdir(dirPath));
   }
 
   async isInitialized(): Promise<boolean> {
@@ -97,7 +129,7 @@ export class JsonStorageBackend implements StorageBackend {
     const records: StoredProblemRecord[] = [];
 
     for (const entry of entries) {
-      if (!entry.isDirectory()) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) {
         continue;
       }
       const problemDir = path.join(problemsRootDir, entry.name);
@@ -131,7 +163,7 @@ export class JsonStorageBackend implements StorageBackend {
     const records: StoredApproachRecord[] = [];
 
     for (const entry of entries) {
-      if (!entry.isDirectory()) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) {
         continue;
       }
       const approachDir = path.join(approachesRootDir, entry.name);
@@ -156,7 +188,22 @@ export class JsonStorageBackend implements StorageBackend {
     await atomicWriteJson(path.join(approachDir, APPROACH_FILE_NAME), validated);
   }
 
-  async removeApproachDir(approachesRootDir: string, approachName: string): Promise<void> {
+  private async validateApproachesRoot(approachesRootDir: string): Promise<string> {
+    const resolvedRoot = path.resolve(approachesRootDir);
+    const rootStat = await lstat(resolvedRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to operate inside non-directory or symlinked approaches root "${resolvedRoot}".`,
+      );
+    }
+    return realpath(resolvedRoot);
+  }
+
+  private async validateApproachTargetPath(
+    approachesRootDir: string,
+    approachName: string,
+  ): Promise<{ readonly realRoot: string; readonly realTarget: string }> {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(approachName)) {
       throw new LeetxError(
         'UNSAFE_PATH',
@@ -171,13 +218,7 @@ export class JsonStorageBackend implements StorageBackend {
       throw new LeetxError('UNSAFE_PATH', `Refusing to remove unsafe approach path "${targetDir}".`);
     }
 
-    const rootStat = await lstat(resolvedRoot);
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-      throw new LeetxError(
-        'UNSAFE_PATH',
-        `Refusing to remove inside non-directory or symlinked approaches root "${resolvedRoot}".`,
-      );
-    }
+    const realRoot = await this.validateApproachesRoot(resolvedRoot);
 
     const targetStat = await lstat(targetDir);
     if (targetStat.isSymbolicLink()) {
@@ -193,7 +234,6 @@ export class JsonStorageBackend implements StorageBackend {
       );
     }
 
-    const realRoot = await realpath(resolvedRoot);
     const realTarget = await realpath(targetDir);
     if (
       path.relative(realRoot, realTarget) !== approachName ||
@@ -205,7 +245,167 @@ export class JsonStorageBackend implements StorageBackend {
       );
     }
 
-    await rm(targetDir, { recursive: true, force: false });
+    return { realRoot, realTarget };
+  }
+
+  private async validateStagedApproachPath(
+    approachesRootDir: string,
+    stagedDir: string,
+    expectedApproachName?: string,
+  ): Promise<{ readonly realRoot: string; readonly realStaged: string; readonly approachName: string }> {
+    const realRoot = await this.validateApproachesRoot(approachesRootDir);
+    const resolvedStaged = path.resolve(stagedDir);
+    const stagingName = path.basename(resolvedStaged);
+    const match = STAGED_APPROACH_DIR_REGEX.exec(stagingName);
+
+    if (path.dirname(resolvedStaged) !== realRoot || !match?.[1]) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to operate on unsafe staged approach path "${stagedDir}".`,
+      );
+    }
+
+    const stagedOwner = match[1];
+    if (expectedApproachName !== undefined && stagedOwner !== expectedApproachName) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Staged directory "${stagedDir}" belongs to approach "${stagedOwner}", not "${expectedApproachName}".`,
+      );
+    }
+
+    const stagedStat = await lstat(resolvedStaged);
+    if (stagedStat.isSymbolicLink() || !stagedStat.isDirectory()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to operate on symlinked or non-directory staged path "${resolvedStaged}".`,
+      );
+    }
+
+    const realStaged = await realpath(resolvedStaged);
+    if (path.dirname(realStaged) !== realRoot || path.basename(realStaged) !== stagingName) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Resolved staged path "${realStaged}" escapes approaches directory "${realRoot}".`,
+      );
+    }
+
+    return { realRoot, realStaged, approachName: stagedOwner };
+  }
+
+  /**
+   * Reserves an exclusive staging container directory via `mkdir(..., { recursive: false })`
+   * (atomic `O_EXCL`-equivalent directory creation on POSIX and Windows) and moves the
+   * validated approach directory inside it as `<stagingContainer>/<approachName>`.
+   * Serialized per approaches root within one Node.js process.
+   */
+  async stageApproachDir(approachesRootDir: string, approachName: string): Promise<string> {
+    const lockKey = `staging:${await resolveRealLockKey(approachesRootDir)}`;
+    return withInProcessLock(lockKey, async () => {
+      const { realRoot, realTarget } = await this.validateApproachTargetPath(
+        approachesRootDir,
+        approachName,
+      );
+
+      const token = this.generateStagingToken();
+      if (!/^[0-9a-f]{32}$/.test(token)) {
+        throw new LeetxError('UNSAFE_PATH', `Invalid staging token "${token}".`);
+      }
+
+      const stagingContainer = path.join(realRoot, `.staging-${approachName}-${token}`);
+      try {
+        await mkdir(stagingContainer, { recursive: false });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new ConflictError(
+            `Staging directory "${stagingContainer}" already exists. Refusing to overwrite it.`,
+          );
+        }
+        throw error;
+      }
+
+      const stagedTarget = path.join(stagingContainer, approachName);
+      try {
+        await this.renameDirFn(realTarget, stagedTarget);
+      } catch (error) {
+        await runRollback('Approach staging', error, [
+          {
+            step: 'remove empty staging container',
+            resource: stagingContainer,
+            run: () => removeIgnoringEnoent(this.removeEmptyDirFn, stagingContainer),
+          },
+        ]);
+      }
+
+      return stagingContainer;
+    });
+  }
+
+  /**
+   * Restores a staged approach directory back to `<approachesRoot>/<approachName>`.
+   * Enforces a single-process mutation guarantee via `withInProcessLock('staging:...')` (paired
+   * with `ApproachManager`/`SubmissionManager`'s `approach:` lock) and validates ownership prefix
+   * (`.staging-<approachName>-<token>`) before moving the payload.
+   *
+   * Supported concurrency model: single Node.js process only. Because Node.js `fs.rename` does
+   * not expose a portable `RENAME_NOREPLACE` flag, checking destination existence with `lstat`
+   * followed by `rename` does NOT prevent an external OS process from creating an empty directory
+   * at `destination` in the window between `lstat` and `rename`.
+   */
+  async restoreStagedApproachDir(
+    approachesRootDir: string,
+    approachName: string,
+    stagedDir: string,
+  ): Promise<void> {
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(approachName)) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to restore approach with non-canonical identifier "${approachName}".`,
+      );
+    }
+
+    const lockKey = `staging:${await resolveRealLockKey(approachesRootDir)}`;
+    return withInProcessLock(lockKey, async () => {
+      const { realRoot, realStaged } = await this.validateStagedApproachPath(
+        approachesRootDir,
+        stagedDir,
+        approachName,
+      );
+
+      const stagedPayload = path.join(realStaged, approachName);
+      const payloadStat = await lstat(stagedPayload);
+      if (payloadStat.isSymbolicLink() || !payloadStat.isDirectory()) {
+        throw new LeetxError(
+          'UNSAFE_PATH',
+          `Refusing to restore symlinked or non-directory staged payload "${stagedPayload}".`,
+        );
+      }
+
+      const destination = path.join(realRoot, approachName);
+      if (await pathExistsStrict(destination)) {
+        throw new ConflictError(
+          `Cannot restore staged approach to "${destination}" because the destination already exists.`,
+        );
+      }
+
+      await this.renameDirFn(stagedPayload, destination);
+      try {
+        await removeIgnoringEnoent(this.removeEmptyDirFn, realStaged);
+      } catch (cleanupError) {
+        throw new StagedContainerCleanupError({
+          stagedDir: realStaged,
+          restoredDestination: destination,
+          cause: cleanupError,
+        });
+      }
+    });
+  }
+
+  async removeStagedApproachDir(approachesRootDir: string, stagedDir: string): Promise<void> {
+    const lockKey = `staging:${await resolveRealLockKey(approachesRootDir)}`;
+    return withInProcessLock(lockKey, async () => {
+      const { realStaged } = await this.validateStagedApproachPath(approachesRootDir, stagedDir);
+      await rm(realStaged, { recursive: true, force: false });
+    });
   }
 
   async readSubmissionManifest(submissionsDir: string): Promise<SubmissionManifest> {

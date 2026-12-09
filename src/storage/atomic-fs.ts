@@ -5,6 +5,7 @@ import {
   mkdir,
   open,
   readFile,
+  realpath,
   rename,
   unlink,
   writeFile,
@@ -39,6 +40,84 @@ const DEFAULT_EXCLUSIVE_FILE_OPS: ExclusiveFileOps = {
   lstatPath: (filePath: string) => lstat(filePath),
   unlinkPath: (filePath: string) => unlink(filePath),
 };
+
+const inProcessLocks = new Map<string, Promise<void>>();
+
+export async function resolveRealLockKey(
+  targetPath: string,
+  realpathFn: (target: string) => Promise<string> = realpath,
+): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  try {
+    return await realpathFn(resolved);
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return resolved;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Serializes async operations per lock key within a single Node.js process (FIFO).
+ * Does not coordinate across separate OS processes.
+ */
+export async function withInProcessLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = inProcessLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  inProcessLocks.set(key, tail);
+
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (inProcessLocks.get(key) === tail) {
+      inProcessLocks.delete(key);
+    }
+  }
+}
+
+export function isEnoentError(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+}
+
+export async function removeIgnoringEnoent(
+  removeFn: (targetPath: string) => Promise<void>,
+  targetPath: string,
+): Promise<void> {
+  try {
+    await removeFn(targetPath);
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Checks whether a path exists using `lstat` (does not follow symlinks).
+ * Returns `false` only when `lstat` fails with `ENOENT`; propagates `EACCES` and all other errors.
+ */
+export async function pathExistsStrict(
+  targetPath: string,
+  lstatFn: (target: string) => Promise<unknown> = lstat,
+): Promise<boolean> {
+  try {
+    await lstatFn(targetPath);
+    return true;
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return false;
+    }
+    throw error;
+  }
+}
 
 export async function pathExists(targetPath: string): Promise<boolean> {
   try {

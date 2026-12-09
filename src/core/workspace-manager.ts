@@ -1,3 +1,4 @@
+import { lstat, readFile, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import {
   CURRENT_SCHEMA_VERSION,
@@ -20,7 +21,13 @@ import {
   type LanguageStatusEntry,
 } from '../languages/registry.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
-import { ensureDir, pathExists } from '../storage/atomic-fs.js';
+import {
+  atomicWriteText,
+  ensureDir,
+  pathExists,
+  pathExistsStrict,
+  removeIgnoringEnoent,
+} from '../storage/atomic-fs.js';
 import {
   getConfigPath,
   getLanguagesPath,
@@ -29,7 +36,13 @@ import {
   getStatePath,
 } from '../utils/paths.js';
 import { resolveExecutable, runProcess } from '../utils/process.js';
-import { ConfigValidationError, ConflictError, UnsupportedLanguageError } from './errors.js';
+import {
+  ConfigValidationError,
+  ConflictError,
+  runRollback,
+  UnsupportedLanguageError,
+  type RollbackStep,
+} from './errors.js';
 
 export interface InitWorkspaceOptions {
   readonly workspaceName?: string | undefined;
@@ -72,15 +85,32 @@ export class WorkspaceManager {
   private readonly workspaceRoot: string;
   private readonly storage: StorageBackend;
   private readonly languageRegistry: LanguageRegistry;
+  private readonly ensureDirFn: (dirPath: string) => Promise<void>;
+  private readonly removeFileFn: (filePath: string) => Promise<void>;
+  private readonly removeEmptyDirFn: (dirPath: string) => Promise<void>;
+  private readonly writeTextFileFn: (filePath: string, content: string) => Promise<void>;
+  private readonly lstatFn: (targetPath: string) => Promise<unknown>;
 
   constructor(
     workspaceRoot: string,
     storage: StorageBackend,
     languageRegistry: LanguageRegistry = createDefaultLanguageRegistry(),
+    options?: {
+      readonly ensureDir?: ((dirPath: string) => Promise<void>) | undefined;
+      readonly removeFile?: ((filePath: string) => Promise<void>) | undefined;
+      readonly removeEmptyDir?: ((dirPath: string) => Promise<void>) | undefined;
+      readonly writeTextFile?: ((filePath: string, content: string) => Promise<void>) | undefined;
+      readonly lstat?: ((targetPath: string) => Promise<unknown>) | undefined;
+    },
   ) {
     this.workspaceRoot = path.resolve(workspaceRoot);
     this.storage = storage;
     this.languageRegistry = languageRegistry;
+    this.ensureDirFn = options?.ensureDir ?? ensureDir;
+    this.removeFileFn = options?.removeFile ?? ((filePath) => unlink(filePath));
+    this.removeEmptyDirFn = options?.removeEmptyDir ?? ((dirPath) => rmdir(dirPath));
+    this.writeTextFileFn = options?.writeTextFile ?? atomicWriteText;
+    this.lstatFn = options?.lstat ?? ((targetPath) => lstat(targetPath));
   }
 
   async isInitialized(): Promise<boolean> {
@@ -142,24 +172,125 @@ export class WorkspaceManager {
 
     const leetxDir = getLeetxDir(this.workspaceRoot);
     const problemsDir = getProblemsRootDir(this.workspaceRoot, config);
+    const configPath = getConfigPath(this.workspaceRoot);
+    const languagesPath = getLanguagesPath(this.workspaceRoot);
+    const statePath = getStatePath(this.workspaceRoot);
 
-    await ensureDir(leetxDir);
-    await ensureDir(problemsDir);
+    const leetxDirExisted = await pathExistsStrict(leetxDir, this.lstatFn);
+    const problemsDirExisted = await pathExistsStrict(problemsDir, this.lstatFn);
+    const configExisted = await pathExistsStrict(configPath, this.lstatFn);
+    const languagesExisted = await pathExistsStrict(languagesPath, this.lstatFn);
+    const stateExisted = await pathExistsStrict(statePath, this.lstatFn);
 
-    await this.storage.writeConfig(config);
-    if (!alreadyInitialized || !(await pathExists(getLanguagesPath(this.workspaceRoot))) || options.overwrite) {
-      await this.storage.writeLanguageConfig(languagesConfig);
-    }
-    if (!alreadyInitialized || !(await pathExists(getStatePath(this.workspaceRoot))) || options.overwrite) {
-      await this.storage.writeState(state);
+    const prevConfigRaw = configExisted ? await readFile(configPath, 'utf8') : null;
+    const prevLanguagesRaw = languagesExisted ? await readFile(languagesPath, 'utf8') : null;
+    const prevStateRaw = stateExisted ? await readFile(statePath, 'utf8') : null;
+
+    const willWriteLanguages = !alreadyInitialized || !languagesExisted || Boolean(options.overwrite);
+    const willWriteState = !alreadyInitialized || !stateExisted || Boolean(options.overwrite);
+
+    let createdLeetxDir = false;
+    let createdProblemsDir = false;
+    let wroteConfig = false;
+    let wroteLanguages = false;
+    let wroteState = false;
+
+    try {
+      if (!leetxDirExisted) {
+        createdLeetxDir = true;
+      }
+      await this.ensureDirFn(leetxDir);
+
+      if (!problemsDirExisted) {
+        createdProblemsDir = true;
+      }
+      await this.ensureDirFn(problemsDir);
+
+      wroteConfig = true;
+      await this.storage.writeConfig(config);
+
+      if (willWriteLanguages) {
+        wroteLanguages = true;
+        await this.storage.writeLanguageConfig(languagesConfig);
+      }
+
+      if (willWriteState) {
+        wroteState = true;
+        await this.storage.writeState(state);
+      }
+    } catch (error) {
+      const steps: RollbackStep[] = [];
+      if (wroteState) {
+        steps.push(
+          prevStateRaw !== null
+            ? {
+                step: 'restore workspace state',
+                resource: statePath,
+                run: () => this.writeTextFileFn(statePath, prevStateRaw),
+              }
+            : {
+                step: 'remove created workspace state',
+                resource: statePath,
+                run: () => removeIgnoringEnoent(this.removeFileFn, statePath),
+              },
+        );
+      }
+      if (wroteLanguages) {
+        steps.push(
+          prevLanguagesRaw !== null
+            ? {
+                step: 'restore languages config',
+                resource: languagesPath,
+                run: () => this.writeTextFileFn(languagesPath, prevLanguagesRaw),
+              }
+            : {
+                step: 'remove created languages config',
+                resource: languagesPath,
+                run: () => removeIgnoringEnoent(this.removeFileFn, languagesPath),
+              },
+        );
+      }
+      if (wroteConfig) {
+        steps.push(
+          prevConfigRaw !== null
+            ? {
+                step: 'restore workspace config',
+                resource: configPath,
+                run: () => this.writeTextFileFn(configPath, prevConfigRaw),
+              }
+            : {
+                step: 'remove created workspace config',
+                resource: configPath,
+                run: () => removeIgnoringEnoent(this.removeFileFn, configPath),
+              },
+        );
+      }
+      if (createdProblemsDir) {
+        steps.push({
+          step: 'remove created problems directory',
+          resource: problemsDir,
+          run: () => removeIgnoringEnoent(this.removeEmptyDirFn, problemsDir),
+        });
+      }
+      if (createdLeetxDir) {
+        steps.push({
+          step: 'remove created .leetx directory',
+          resource: leetxDir,
+          run: () => removeIgnoringEnoent(this.removeEmptyDirFn, leetxDir),
+        });
+      }
+      if (steps.length > 0) {
+        await runRollback('Workspace initialization', error, steps);
+      }
+      throw error;
     }
 
     return {
       workspaceRoot: this.workspaceRoot,
       leetxDir,
-      configPath: getConfigPath(this.workspaceRoot),
-      languagesPath: getLanguagesPath(this.workspaceRoot),
-      statePath: getStatePath(this.workspaceRoot),
+      configPath,
+      languagesPath,
+      statePath,
       problemsDir,
       config,
       reinitialized: alreadyInitialized,
@@ -247,22 +378,71 @@ export class WorkspaceManager {
       throw new ConfigValidationError(`Invalid value for "${key}": ${issues}`, validated.error);
     }
 
-    await this.storage.writeConfig(validated.data);
-    if (key === 'defaultLanguage') {
-      try {
-        const state = await this.storage.readState();
+    const targetProblemsDir =
+      key === 'directories.problemsDir'
+        ? getProblemsRootDir(this.workspaceRoot, validated.data)
+        : undefined;
+    const targetProblemsDirExisted =
+      targetProblemsDir !== undefined
+        ? await pathExistsStrict(targetProblemsDir, this.lstatFn)
+        : true;
+
+    // Production JsonStorageBackend.writeConfig uses atomicWriteJson (sibling .tmp file + rename),
+    // so a failed writeConfig leaves config.json intact. Including writeConfig inside the transaction
+    // and marking wroteConfig beforehand also protects against non-atomic StorageBackend implementations.
+    let wroteConfig = false;
+    let wroteState = false;
+    let originalState: WorkspaceState | undefined;
+    let createdProblemsDir = false;
+
+    try {
+      wroteConfig = true;
+      await this.storage.writeConfig(validated.data);
+
+      if (key === 'defaultLanguage') {
+        originalState = await this.storage.readState();
+        wroteState = true;
         await this.storage.writeState({
-          ...state,
+          ...originalState,
           activeLanguage: validated.data.defaultLanguage,
           updatedAt: now,
         });
-      } catch (error) {
-        await this.storage.writeConfig(current).catch(() => {});
-        throw error;
       }
-    }
-    if (key === 'directories.problemsDir') {
-      await ensureDir(getProblemsRootDir(this.workspaceRoot, validated.data));
+
+      if (targetProblemsDir !== undefined) {
+        if (!targetProblemsDirExisted) {
+          createdProblemsDir = true;
+        }
+        await this.ensureDirFn(targetProblemsDir);
+      }
+    } catch (error) {
+      const steps: RollbackStep[] = [];
+      if (createdProblemsDir && targetProblemsDir !== undefined) {
+        steps.push({
+          step: 'remove partially created problems directory',
+          resource: targetProblemsDir,
+          run: () => removeIgnoringEnoent(this.removeEmptyDirFn, targetProblemsDir),
+        });
+      }
+      if (wroteState && originalState !== undefined) {
+        const prevState = originalState;
+        steps.push({
+          step: 'restore workspace state',
+          resource: getStatePath(this.workspaceRoot),
+          run: () => this.storage.writeState(prevState),
+        });
+      }
+      if (wroteConfig) {
+        steps.push({
+          step: 'restore workspace config',
+          resource: getConfigPath(this.workspaceRoot),
+          run: () => this.storage.writeConfig(current),
+        });
+      }
+      if (steps.length > 0) {
+        await runRollback('Configuration update', error, steps);
+      }
+      throw error;
     }
     return validated.data;
   }

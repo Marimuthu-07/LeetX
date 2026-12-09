@@ -39,29 +39,119 @@ export interface RollbackFailure {
   readonly error: unknown;
 }
 
+export interface RollbackStep {
+  readonly step: string;
+  readonly resource: string;
+  readonly run: () => Promise<void>;
+}
+
 function formatErrorDetail(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export class SetupRollbackError extends LeetxError {
+export class TransactionRollbackError extends LeetxError {
+  readonly operation: string;
   readonly originalError: unknown;
   readonly rollbackFailures: readonly RollbackFailure[];
 
   constructor(options: {
+    readonly operation: string;
     readonly originalError: unknown;
     readonly rollbackFailures: readonly RollbackFailure[];
+    readonly code?: string | undefined;
   }) {
     const originalDetail = formatErrorDetail(options.originalError);
     const rollbackDetails = options.rollbackFailures
       .map((failure) => `[${failure.step} (${failure.resource}): ${formatErrorDetail(failure.error)}]`)
       .join('; ');
     const message =
-      `Setup failed: ${originalDetail}. Additionally, ${options.rollbackFailures.length} rollback step(s) failed: ${rollbackDetails}`;
+      `${options.operation} failed: ${originalDetail}. Additionally, ${options.rollbackFailures.length} rollback step(s) failed: ${rollbackDetails}`;
 
-    super('SETUP_ROLLBACK_FAILED', message, 1, options.originalError);
+    super(options.code ?? 'TRANSACTION_ROLLBACK_FAILED', message, 1, options.originalError);
+    this.operation = options.operation;
     this.originalError = options.originalError;
     this.rollbackFailures = [...options.rollbackFailures];
   }
+}
+
+export class SetupRollbackError extends TransactionRollbackError {
+  constructor(options: {
+    readonly originalError: unknown;
+    readonly rollbackFailures: readonly RollbackFailure[];
+  }) {
+    super({
+      operation: 'Setup',
+      originalError: options.originalError,
+      rollbackFailures: options.rollbackFailures,
+      code: 'SETUP_ROLLBACK_FAILED',
+    });
+  }
+}
+
+export class StagedContainerCleanupError extends LeetxError {
+  readonly stagedDir: string;
+  readonly restoredDestination: string;
+
+  constructor(options: {
+    readonly stagedDir: string;
+    readonly restoredDestination: string;
+    readonly cause: unknown;
+  }) {
+    const detail = formatErrorDetail(options.cause);
+    super(
+      'STAGED_CONTAINER_CLEANUP_FAILED',
+      `Restored approach directory to "${options.restoredDestination}", but failed to remove empty staging container "${options.stagedDir}": ${detail}. Remove "${options.stagedDir}" manually.`,
+      1,
+      options.cause,
+    );
+    this.stagedDir = options.stagedDir;
+    this.restoredDestination = options.restoredDestination;
+  }
+}
+
+/**
+ * Executes every rollback step independently even if an earlier step fails, preserving the
+ * original error. Throws TransactionRollbackError if any rollback step fails, or rethrows the
+ * original error unchanged when all rollback steps succeed.
+ */
+export async function runRollback(
+  operation: string,
+  originalError: unknown,
+  steps: readonly RollbackStep[],
+  options?: { readonly code?: string | undefined },
+): Promise<never> {
+  const rollbackFailures: RollbackFailure[] = [];
+
+  for (const item of steps) {
+    try {
+      await item.run();
+    } catch (rollbackError) {
+      if (rollbackError instanceof StagedContainerCleanupError) {
+        rollbackFailures.push({
+          step: 'remove empty staging container',
+          resource: rollbackError.stagedDir,
+          error: rollbackError,
+        });
+      } else {
+        rollbackFailures.push({
+          step: item.step,
+          resource: item.resource,
+          error: rollbackError,
+        });
+      }
+    }
+  }
+
+  if (rollbackFailures.length > 0) {
+    throw new TransactionRollbackError({
+      operation,
+      originalError,
+      rollbackFailures,
+      code: options?.code,
+    });
+  }
+
+  throw originalError;
 }
 
 export class ConfigValidationError extends LeetxError {
