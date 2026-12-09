@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -343,4 +343,31 @@ describe('leetx CLI integration (built dist/cli/index.js)', () => {
     });
     expect(symlinkRes.stdout.trim()).toBe('0.1.0');
   }, 30000);
+
+  it('runs CLI entrypoint when located in a path with spaces (directly and via symlink)', async () => {
+    const baseDir = await makeTempWorkspace();
+    await symlink(path.resolve(process.cwd(), 'node_modules'), path.join(baseDir, 'node_modules'));
+
+    const spacedDir = path.join(baseDir, 'dir with spaces');
+    await mkdir(spacedDir, { recursive: true });
+    const spacedEntry = path.join(spacedDir, 'leetx entry.js');
+    await copyFile(CLI_ENTRY, spacedEntry);
+
+    const directRes = await execFileAsync(process.execPath, [spacedEntry, '--version'], {
+      cwd: baseDir,
+      env: { ...process.env, NO_COLOR: '1' },
+    });
+    expect(directRes.stdout.trim()).toBe('0.1.0');
+
+    const binDir = path.join(baseDir, 'bin');
+    await mkdir(binDir, { recursive: true });
+    const binSymlink = path.join(binDir, 'leetx');
+    await symlink(spacedEntry, binSymlink);
+
+    const symlinkRes = await execFileAsync(process.execPath, [binSymlink, '--version'], {
+      cwd: baseDir,
+      env: { ...process.env, NO_COLOR: '1' },
+    });
+    expect(symlinkRes.stdout.trim()).toBe('0.1.0');
+  }, 15000);
 });
