@@ -95,6 +95,7 @@ export interface LanguageAdapter {
     readonly sourceCode: string;
     readonly cases: readonly TestCaseInput[];
   }): void;
+  prepareCompileSource?(sourceCode: string): string;
   generateHarness(request: HarnessRequest): Promise<GeneratedHarness>;
   compile?(sourceFiles: readonly string[], outDir: string): Promise<CompileResult>;
   buildExecutionCommand?(options: {

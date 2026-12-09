@@ -18,6 +18,7 @@ import {
   JAVA_SUPPORTED_TYPES,
   JAVA_TYPES_FILE_NAME,
   JavaLanguageAdapter,
+  prepareJavaCompileSource,
   validateJavaLongPrecision,
   validateJavaSignature,
   validateJavaSource,
@@ -967,5 +968,122 @@ describe('Java runner end-to-end (real javac + java)', () => {
       onWarning: () => {},
     });
     expect(nestedRes.passedCount).toBe(1);
+  }, 30000);
+
+  it('prepareJavaCompileSource preserves line numbers and optional UTF-8 BOM', () => {
+    const plain = 'class Solution {\n    int x = 1;\n}\n';
+    const preparedPlain = prepareJavaCompileSource(plain);
+    expect(preparedPlain).toBe('import java.util.*; class Solution {\n    int x = 1;\n}\n');
+    expect(preparedPlain.split('\n')).toHaveLength(plain.split('\n').length);
+
+    const withBom = '\uFEFF// comment\nclass Solution {}\n';
+    const preparedBom = prepareJavaCompileSource(withBom);
+    expect(preparedBom).toBe('\uFEFFimport java.util.*; // comment\nclass Solution {}\n');
+    expect(preparedBom.split('\n')).toHaveLength(withBom.split('\n').length);
+  });
+
+  itWithJavac('compiles Map/HashMap without imports in temp copy only, preserves line numbers, and supports user imports', async () => {
+    const { root, tests, runner } = await setupWorkspace();
+    await tests.setProblemSignature({
+      problemIdentifier: 1,
+      methodName: 'twoSum',
+      params: 'nums:int[],target:int',
+      returnType: 'int[]',
+    });
+    await tests.addTestCase({
+      problemIdentifier: 1,
+      argsJson: '[[2,7,11,15],9]',
+      expectedJson: '[0,1]',
+    });
+
+    const solutionPath = path.join(
+      root,
+      'problems',
+      '0001-two-sum',
+      'approaches',
+      'hashmap',
+      'java',
+      'Solution.java',
+    );
+
+    // 1. No imports at all, using Map & HashMap
+    const noImportSource = [
+      '// Problem 1: Two Sum (hashmap)',
+      'class Solution {',
+      '    public int[] twoSum(int[] nums, int target) {',
+      '        Map<Integer, Integer> seen = new HashMap<>();',
+      '        for (int i = 0; i < nums.length; i++) {',
+      '            int comp = target - nums[i];',
+      '            if (seen.containsKey(comp)) return new int[] { seen.get(comp), i };',
+      '            seen.put(nums[i], i);',
+      '        }',
+      '        return new int[0];',
+      '    }',
+      '}',
+      '',
+    ].join('\n');
+    await writeFile(solutionPath, noImportSource, 'utf8');
+
+    const noImportRes = await runner.runTests({
+      problemIdentifier: 1,
+      approachName: 'hashmap',
+      language: 'java',
+      onWarning: () => {},
+    });
+    expect(noImportRes.passedCount).toBe(1);
+    expect(noImportRes.totalCount).toBe(1);
+    // Original file on disk must never be modified
+    expect(await readFile(solutionPath, 'utf8')).toBe(noImportSource);
+
+    // 2. User's own imports (single-type + non-util + explicit java.util.*) still work
+    const userImportsSource = [
+      'import java.math.BigInteger;',
+      'import java.util.HashMap;',
+      'import java.util.*;',
+      'class Solution {',
+      '    public int[] twoSum(int[] nums, int target) {',
+      '        BigInteger zero = BigInteger.ZERO;',
+      '        Map<Integer, Integer> seen = new HashMap<>();',
+      '        seen.put(nums[0], zero.intValue());',
+      '        return new int[] { seen.get(nums[0]), 1 };',
+      '    }',
+      '}',
+      '',
+    ].join('\n');
+    await writeFile(solutionPath, userImportsSource, 'utf8');
+
+    const userImportsRes = await runner.runTests({
+      problemIdentifier: 1,
+      approachName: 'hashmap',
+      language: 'java',
+      onWarning: () => {},
+    });
+    expect(userImportsRes.passedCount).toBe(1);
+    expect(await readFile(solutionPath, 'utf8')).toBe(userImportsSource);
+
+    // 3. Compile error line number remains unchanged (line 5)
+    const errorOnLine5Source = [
+      '// line 1',
+      'class Solution {',
+      '    public int[] twoSum(int[] nums, int target) {',
+      '        Map<Integer, Integer> m = new HashMap<>();',
+      '        int bad = unknownSymbol;',
+      '        return new int[0];',
+      '    }',
+      '}',
+      '',
+    ].join('\n');
+    await writeFile(solutionPath, errorOnLine5Source, 'utf8');
+
+    const errLineRes = await runner.runTests({
+      problemIdentifier: 1,
+      approachName: 'hashmap',
+      language: 'java',
+      onWarning: () => {},
+    });
+    expect(errLineRes.passedCount).toBe(0);
+    expect(errLineRes.results[0]?.errorKind).toBe('compile');
+    expect(errLineRes.results[0]?.errorMessage).toContain('Solution.java:5: error:');
+    expect(await readFile(solutionPath, 'utf8')).toBe(errorOnLine5Source);
   }, 30000);
 });

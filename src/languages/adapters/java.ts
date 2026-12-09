@@ -158,6 +158,18 @@ export function validateJavaLongPrecision(
   validateSignatureLongPrecision(validated, caseId, args, expected);
 }
 
+/**
+ * Injects `import java.util.*;` on line 1 of the temporary compile copy so Java
+ * solutions using Map/HashMap/etc. without explicit imports compile while
+ * preserving compiler line numbers.
+ */
+export function prepareJavaCompileSource(sourceCode: string): string {
+  if (sourceCode.startsWith('\uFEFF')) {
+    return `\uFEFFimport java.util.*; ${sourceCode.slice(1)}`;
+  }
+  return `import java.util.*; ${sourceCode}`;
+}
+
 export function classifyJavacErrorOrigin(
   stderr: string,
   userEntryFileName = 'Solution.java',
@@ -251,6 +263,10 @@ export class JavaLanguageAdapter implements LanguageAdapter {
     for (const testCase of options.cases) {
       validateSignatureLongPrecision(validated, testCase.id, testCase.args, testCase.expected);
     }
+  }
+
+  prepareCompileSource(sourceCode: string): string {
+    return prepareJavaCompileSource(sourceCode);
   }
 
   async buildExecutionCommand(options: {

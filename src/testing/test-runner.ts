@@ -420,6 +420,14 @@ export class LeetxTestRunner implements TestRunner {
         timeoutMs,
       },
       async (ws) => {
+        if (adapter.prepareCompileSource) {
+          const copiedSource = await readFile(ws.copiedSolutionPath, 'utf8');
+          const preparedSource = adapter.prepareCompileSource(copiedSource);
+          if (preparedSource !== copiedSource) {
+            await writeFile(ws.copiedSolutionPath, preparedSource, 'utf8');
+          }
+        }
+
         const harness = await adapter.generateHarness({
           solutionFile: ws.copiedSolutionPath,
           signature,
