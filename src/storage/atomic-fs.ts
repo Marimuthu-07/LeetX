@@ -11,7 +11,7 @@ import {
 } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import type { ZodType, ZodTypeDef } from 'zod';
+import type { ZodType } from 'zod';
 import { StorageCorruptionError } from '../core/errors.js';
 
 export interface ExclusiveFileHandleLike {
@@ -182,7 +182,7 @@ export async function safeWriteText(
 
 export async function readValidatedJson<T>(
   filePath: string,
-  schema: ZodType<T, ZodTypeDef, unknown>,
+  schema: ZodType<T, unknown>,
 ): Promise<T> {
   let raw: string;
   try {
