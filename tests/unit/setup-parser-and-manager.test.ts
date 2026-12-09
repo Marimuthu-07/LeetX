@@ -381,9 +381,10 @@ describe('SetupManager safety, existing files, and rollback', () => {
     expect(casesAfterKeep.examples.map((c) => c.expected)).toEqual([7, 12]);
     expect(casesAfterKeep.custom).toHaveLength(1);
 
-    // Replacing examples requires explicit confirmReplaceExamples
+    // Re-preview after keptRes updated problem.json, then verify replacing examples requires explicit confirmReplaceExamples
+    const plan3 = await setup.previewSetup({ problemId: 42, rawText: updatedPaste });
     await expect(
-      setup.applySetup(plan2, {
+      setup.applySetup(plan3, {
         confirmExistingProblem: true,
         confirmSignatureOverwrite: true,
         replaceExamples: true,
@@ -391,7 +392,7 @@ describe('SetupManager safety, existing files, and rollback', () => {
       }),
     ).rejects.toThrow(ConflictError);
 
-    const replacedRes = await setup.applySetup(plan2, {
+    const replacedRes = await setup.applySetup(plan3, {
       confirmExistingProblem: true,
       confirmSignatureOverwrite: true,
       replaceExamples: true,

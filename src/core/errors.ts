@@ -22,8 +22,45 @@ export class WorkspaceNotInitializedError extends LeetxError {
 }
 
 export class ConflictError extends LeetxError {
-  constructor(message: string) {
-    super('CONFLICT', message);
+  constructor(message: string, code = 'CONFLICT', cause?: unknown) {
+    super(code, message, 1, cause);
+  }
+}
+
+export class StaleSetupPlanError extends ConflictError {
+  constructor(message: string, cause?: unknown) {
+    super(message, 'STALE_SETUP_PLAN', cause);
+  }
+}
+
+export interface RollbackFailure {
+  readonly step: string;
+  readonly resource: string;
+  readonly error: unknown;
+}
+
+function formatErrorDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export class SetupRollbackError extends LeetxError {
+  readonly originalError: unknown;
+  readonly rollbackFailures: readonly RollbackFailure[];
+
+  constructor(options: {
+    readonly originalError: unknown;
+    readonly rollbackFailures: readonly RollbackFailure[];
+  }) {
+    const originalDetail = formatErrorDetail(options.originalError);
+    const rollbackDetails = options.rollbackFailures
+      .map((failure) => `[${failure.step} (${failure.resource}): ${formatErrorDetail(failure.error)}]`)
+      .join('; ');
+    const message =
+      `Setup failed: ${originalDetail}. Additionally, ${options.rollbackFailures.length} rollback step(s) failed: ${rollbackDetails}`;
+
+    super('SETUP_ROLLBACK_FAILED', message, 1, options.originalError);
+    this.originalError = options.originalError;
+    this.rollbackFailures = [...options.rollbackFailures];
   }
 }
 
