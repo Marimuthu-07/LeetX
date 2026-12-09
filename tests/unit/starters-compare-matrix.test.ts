@@ -52,14 +52,15 @@ describe('signature-aware starter generation', () => {
     const pyDesc = resolveLanguageDescriptor('python3')!;
     const cppDesc = resolveLanguageDescriptor('cpp')!;
 
-    // 1. Without signature -> generic stub
+    // 1. Without signature -> generic stub with neutral TODO
     const genericJava = renderStarterTemplateWithInfo(javaDesc, {
       problemId: 1,
       problemTitle: 'Two Sum',
       approachName: 'hashmap',
     });
     expect(genericJava.fallbackNote).toBeUndefined();
-    expect(genericJava.code).toContain('// TODO: Implement solve');
+    expect(genericJava.code).toContain('// TODO: Implement solution method');
+    expect(genericJava.code).not.toContain('Implement solve');
 
     // 2. With whitelisted Java signature (including List import)
     const sigJava = renderStarterTemplateWithInfo(javaDesc, {
@@ -222,13 +223,17 @@ describe('signature-aware starter generation', () => {
     expect(listNodeJava.fallbackNote).toBeUndefined();
     expect(listNodeJava.code).toContain('public ListNode addTwoNumbers(ListNode l1, ListNode l2)');
 
-    // 5. Integration with ApproachManager: signature set AFTER stub exists never overwrites
+    // 5. Integration with ApproachManager: pre-signature neutral TODO, never overwrite on signature set, post-signature method & types
     const { approaches, tests } = await makeWorkspace();
     const first = await approaches.addApproach({
       problemIdentifier: 1,
       name: 'brute-force',
       language: 'java',
     });
+    const preSigContent = await readFile(first.solutionFilePath, 'utf8');
+    expect(preSigContent).toContain('// TODO: Implement solution method');
+    expect(preSigContent).not.toContain('Implement solve');
+
     const customStub = 'class Solution {\n    // existing user stub\n}\n';
     await writeFile(first.solutionFilePath, customStub, 'utf8');
 
@@ -238,6 +243,8 @@ describe('signature-aware starter generation', () => {
       params: 'nums:int[],target:int',
       returnType: 'int[]',
     });
+    // Setting the signature must never rewrite an existing solution file
+    expect(await readFile(first.solutionFilePath, 'utf8')).toBe(customStub);
 
     const resolved = await approaches.resolveSolutionFile({
       problemIdentifier: 1,
@@ -248,7 +255,7 @@ describe('signature-aware starter generation', () => {
     expect(resolved.created).toBe(false);
     expect(await readFile(first.solutionFilePath, 'utf8')).toBe(customStub);
 
-    // New approach created AFTER signature gets signature-aware starter
+    // New approach created AFTER signature gets signature-aware starter with method name & types
     const second = await approaches.addApproach({
       problemIdentifier: 1,
       name: 'hashmap',

@@ -112,7 +112,7 @@ export function renderJavaStarterCode(
       code: [
         ...commentLines,
         'class Solution {',
-        '    // TODO: Implement solve',
+        '    // TODO: Implement solution method',
         '}',
         '',
       ].join('\n'),
