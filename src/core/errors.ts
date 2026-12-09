@@ -88,6 +88,38 @@ export class SetupRollbackError extends TransactionRollbackError {
   }
 }
 
+export interface AtomicCleanupFailure {
+  readonly step: string;
+  readonly error: unknown;
+}
+
+export class AtomicFileCleanupError extends LeetxError {
+  readonly operation: string;
+  readonly filePath: string;
+  readonly originalError: unknown;
+  readonly cleanupFailures: readonly AtomicCleanupFailure[];
+
+  constructor(options: {
+    readonly operation: string;
+    readonly filePath: string;
+    readonly originalError: unknown;
+    readonly cleanupFailures: readonly AtomicCleanupFailure[];
+  }) {
+    const originalDetail = formatErrorDetail(options.originalError);
+    const cleanupDetails = options.cleanupFailures
+      .map((failure) => `[${failure.step}: ${formatErrorDetail(failure.error)}]`)
+      .join('; ');
+    const message =
+      `${options.operation} failed for "${options.filePath}": ${originalDetail}. Additionally, ${options.cleanupFailures.length} cleanup step(s) failed: ${cleanupDetails}`;
+
+    super('ATOMIC_FILE_CLEANUP_FAILED', message, 1, options.originalError);
+    this.operation = options.operation;
+    this.filePath = options.filePath;
+    this.originalError = options.originalError;
+    this.cleanupFailures = [...options.cleanupFailures];
+  }
+}
+
 export class StagedContainerCleanupError extends LeetxError {
   readonly stagedDir: string;
   readonly restoredDestination: string;

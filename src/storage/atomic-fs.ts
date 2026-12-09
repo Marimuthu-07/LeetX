@@ -13,7 +13,11 @@ import {
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { ZodType } from 'zod';
-import { StorageCorruptionError } from '../core/errors.js';
+import {
+  AtomicFileCleanupError,
+  StorageCorruptionError,
+  type AtomicCleanupFailure,
+} from '../core/errors.js';
 
 export interface ExclusiveFileHandleLike {
   stat(): Promise<{ readonly dev: number | bigint; readonly ino: number | bigint }>;
@@ -34,11 +38,29 @@ export interface ExclusiveFileOps {
   readonly unlinkPath: (filePath: string) => Promise<void>;
 }
 
+export interface AtomicWriteTextOps {
+  readonly ensureParentDir: (dirPath: string) => Promise<void>;
+  readonly writeFile: (
+    filePath: string,
+    content: string,
+    options: { readonly encoding: BufferEncoding; readonly mode: number },
+  ) => Promise<void>;
+  readonly rename: (oldPath: string, newPath: string) => Promise<void>;
+  readonly unlink: (filePath: string) => Promise<void>;
+}
+
 const DEFAULT_EXCLUSIVE_FILE_OPS: ExclusiveFileOps = {
   ensureParentDir: ensureDir,
   openExclusive: (filePath: string) => open(filePath, 'wx', 0o644),
   lstatPath: (filePath: string) => lstat(filePath),
   unlinkPath: (filePath: string) => unlink(filePath),
+};
+
+const DEFAULT_ATOMIC_WRITE_TEXT_OPS: AtomicWriteTextOps = {
+  ensureParentDir: ensureDir,
+  writeFile: (filePath, content, options) => writeFile(filePath, content, options),
+  rename: (oldPath, newPath) => rename(oldPath, newPath),
+  unlink: (filePath) => unlink(filePath),
 };
 
 const inProcessLocks = new Map<string, Promise<void>>();
@@ -154,7 +176,8 @@ export async function createDirExclusive(dirPath: string): Promise<boolean> {
 /**
  * Atomically creates a new file only if it does not already exist (O_CREAT | O_EXCL via 'wx').
  * On write failure, verifies via (dev, ino) that the path still points to the created file before
- * unlinking, closes the handle reliably, and preserves the original write error if cleanup fails.
+ * unlinking, closes the handle reliably, and throws AtomicFileCleanupError if any non-ENOENT
+ * cleanup step fails alongside the original write/stat error.
  */
 export async function createFileExclusive(
   filePath: string,
@@ -176,6 +199,7 @@ export async function createFileExclusive(
 
   let primaryError: unknown = undefined;
   let wrote = false;
+  const cleanupFailures: AtomicCleanupFailure[] = [];
 
   try {
     const createdStat = await handle.stat();
@@ -184,19 +208,36 @@ export async function createFileExclusive(
       wrote = true;
     } catch (writeError) {
       primaryError = writeError;
+      let currentStat:
+        | {
+            readonly dev: number | bigint;
+            readonly ino: number | bigint;
+            isSymbolicLink(): boolean;
+          }
+        | undefined;
       try {
-        const currentStat = await ops.lstatPath(filePath);
-        if (
-          !currentStat.isSymbolicLink() &&
-          createdStat.ino !== 0 &&
-          createdStat.ino !== 0n &&
-          currentStat.dev === createdStat.dev &&
-          currentStat.ino === createdStat.ino
-        ) {
-          await ops.unlinkPath(filePath);
+        currentStat = await ops.lstatPath(filePath);
+      } catch (lstatError) {
+        if (!isEnoentError(lstatError)) {
+          cleanupFailures.push({ step: 'inspect partial file', error: lstatError });
         }
-      } catch {
-        // Best-effort cleanup; preserve primaryError even if lstat or unlink fails.
+      }
+
+      if (
+        currentStat !== undefined &&
+        !currentStat.isSymbolicLink() &&
+        createdStat.ino !== 0 &&
+        createdStat.ino !== 0n &&
+        currentStat.dev === createdStat.dev &&
+        currentStat.ino === createdStat.ino
+      ) {
+        try {
+          await ops.unlinkPath(filePath);
+        } catch (unlinkError) {
+          if (!isEnoentError(unlinkError)) {
+            cleanupFailures.push({ step: 'unlink partial file', error: unlinkError });
+          }
+        }
       }
     }
   } catch (statError) {
@@ -207,11 +248,21 @@ export async function createFileExclusive(
     } catch (closeError) {
       if (primaryError === undefined) {
         primaryError = closeError;
+      } else {
+        cleanupFailures.push({ step: 'close file handle', error: closeError });
       }
     }
   }
 
   if (primaryError !== undefined) {
+    if (cleanupFailures.length > 0) {
+      throw new AtomicFileCleanupError({
+        operation: 'Exclusive file creation',
+        filePath,
+        originalError: primaryError,
+        cleanupFailures,
+      });
+    }
     throw primaryError;
   }
 
@@ -220,20 +271,38 @@ export async function createFileExclusive(
 
 /**
  * Writes text atomically via a temporary sibling file and rename (explicit overwrite).
+ * Ignores ENOENT during temporary-file cleanup, and throws AtomicFileCleanupError if unlinking
+ * the temporary file fails for any other reason.
  */
-export async function atomicWriteText(filePath: string, content: string): Promise<void> {
+export async function atomicWriteText(
+  filePath: string,
+  content: string,
+  ops: Partial<AtomicWriteTextOps> = {},
+): Promise<void> {
+  const ensureParentDirFn = ops.ensureParentDir ?? DEFAULT_ATOMIC_WRITE_TEXT_OPS.ensureParentDir;
+  const writeFileFn = ops.writeFile ?? DEFAULT_ATOMIC_WRITE_TEXT_OPS.writeFile;
+  const renameFn = ops.rename ?? DEFAULT_ATOMIC_WRITE_TEXT_OPS.rename;
+  const unlinkFn = ops.unlink ?? DEFAULT_ATOMIC_WRITE_TEXT_OPS.unlink;
+
   const dir = path.dirname(filePath);
-  await ensureDir(dir);
+  await ensureParentDirFn(dir);
   const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
 
   try {
-    await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o644 });
-    await rename(tmpPath, filePath);
+    await writeFileFn(tmpPath, content, { encoding: 'utf8', mode: 0o644 });
+    await renameFn(tmpPath, filePath);
   } catch (error) {
     try {
-      await unlink(tmpPath);
-    } catch {
-      // Ignore cleanup failures if temp file was never created or already moved.
+      await unlinkFn(tmpPath);
+    } catch (unlinkError) {
+      if (!isEnoentError(unlinkError)) {
+        throw new AtomicFileCleanupError({
+          operation: 'Atomic file write',
+          filePath: tmpPath,
+          originalError: error,
+          cleanupFailures: [{ step: 'unlink temporary file', error: unlinkError }],
+        });
+      }
     }
     throw error;
   }
