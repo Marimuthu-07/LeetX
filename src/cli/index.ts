@@ -14,6 +14,7 @@ import { registerListCommand } from './commands/list.js';
 import { registerNoteCommand } from './commands/note.js';
 import { registerPickCommand } from './commands/pick.js';
 import { registerPromoteCommand } from './commands/promote.js';
+import { registerSetupCommand } from './commands/setup.js';
 import { registerShowCommand } from './commands/show.js';
 import { registerSignatureCommand } from './commands/signature.js';
 import { registerStatusCommand } from './commands/status.js';
@@ -35,6 +36,7 @@ export function createProgram(): Command {
   registerConfigCommand(program);
   registerDoctorCommand(program);
   registerPickCommand(program);
+  registerSetupCommand(program);
   registerListCommand(program);
   registerShowCommand(program);
   registerStatusCommand(program);

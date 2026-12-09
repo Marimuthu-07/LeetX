@@ -14,6 +14,14 @@ The walkthrough below sets up and solves **#1 Two Sum** across two approaches (`
 
 ### 1. Initialize workspace, pick a problem, and set the signature
 
+Or set up title, difficulty, Java signature, and example tests in one offline step by pasting problem details (via stdin + `Ctrl+D`, or `--from-file`):
+
+```bash
+leetx setup 1 --from-file ./problem.txt
+```
+
+Or configure each piece manually:
+
 ```bash
 leetx init --name Practice --lang java --yes
 leetx pick 1 --title "Two Sum" --difficulty easy --tags array,hash-table
@@ -153,6 +161,7 @@ leetx init [--name <name>] [--lang <lang>] [--problems-dir <dir>] [--force] [--y
 leetx config [list [--json] | get <key> | set <key> <value>]
 leetx doctor [--no-record] [--json]
 leetx pick <id> [--title <title>] [--slug <slug>] [--difficulty <easy|medium|hard>] [--tags <a,b>]
+leetx setup <id> [--from-file <path>] [--title <title>] [--difficulty <easy|medium|hard>] [--tags <a,b>] [--mutates <param>] [--mode <mode>] [--replace-examples] [--yes]
 leetx list [--difficulty <level>] [--status <status>] [--tag <tag>] [--json]
 leetx show <id> [--json]
 leetx status [--json]
