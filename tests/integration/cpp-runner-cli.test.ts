@@ -149,5 +149,33 @@ describe('leetx test run CLI integration (C++17)', () => {
     expect(failRun.exitCode).toBe(1);
     expect(failRun.stdout).toContain('[FAIL]');
     expect(failRun.stdout).toContain('0/1 passed');
+
+    // Add a second test case and trigger a compile error -> printed once, reports 2 cases not run
+    expect(
+      (await runCli(['test', 'add', '1', '--args', '[[3,2,4],6]', '--expected', '[1,2]'], ws))
+        .exitCode,
+    ).toBe(0);
+    await writeFile(
+      solutionPath,
+      'class Solution { public: vector<int> twoSum(vector<int>& nums, int target) { return missing_cpp_sym; } };\n',
+      'utf8',
+    );
+    const compileFailRun = await runCli(['test', 'run', '1', '-l', 'cpp'], ws);
+    expect(compileFailRun.exitCode).toBe(1);
+    expect(compileFailRun.stdout.match(/solution\.cpp:1:\d+: error:/g)).toHaveLength(1);
+    expect(compileFailRun.stdout).toContain('2 test cases not run.');
+    expect(compileFailRun.stdout).toContain('0/2 passed');
+
+    const compileFailJsonRun = await runCli(['test', 'run', '1', '-l', 'cpp', '--json'], ws);
+    expect(compileFailJsonRun.exitCode).toBe(1);
+    const compileFailJson = JSON.parse(compileFailJsonRun.stdout) as {
+      passedCount: number;
+      totalCount: number;
+      results: Array<{ errorKind?: string }>;
+    };
+    expect(compileFailJson.passedCount).toBe(0);
+    expect(compileFailJson.totalCount).toBe(2);
+    expect(compileFailJson.results).toHaveLength(2);
+    expect(compileFailJson.results.every((r) => r.errorKind === 'compile')).toBe(true);
   }, 45000);
 });

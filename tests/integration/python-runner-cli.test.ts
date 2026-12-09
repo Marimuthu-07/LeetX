@@ -149,5 +149,33 @@ describe('leetx test run CLI integration (Python 3)', () => {
     expect(failRun.exitCode).toBe(1);
     expect(failRun.stdout).toContain('[FAIL]');
     expect(failRun.stdout).toContain('0/1 passed');
+
+    // Add a second test case and trigger a syntax error -> printed once, reports 2 cases not run
+    expect(
+      (await runCli(['test', 'add', '1', '--args', '[[3,2,4],6]', '--expected', '[1,2]'], ws))
+        .exitCode,
+    ).toBe(0);
+    await writeFile(
+      solutionPath,
+      'class Solution:\n    def twoSum(self, nums, target):\n        return (\n',
+      'utf8',
+    );
+    const syntaxFailRun = await runCli(['test', 'run', '1', '-l', 'python3'], ws);
+    expect(syntaxFailRun.exitCode).toBe(1);
+    expect(syntaxFailRun.stdout.match(/SyntaxError/g)).toHaveLength(1);
+    expect(syntaxFailRun.stdout).toContain('2 test cases not run.');
+    expect(syntaxFailRun.stdout).toContain('0/2 passed');
+
+    const syntaxFailJsonRun = await runCli(['test', 'run', '1', '-l', 'python3', '--json'], ws);
+    expect(syntaxFailJsonRun.exitCode).toBe(1);
+    const syntaxFailJson = JSON.parse(syntaxFailJsonRun.stdout) as {
+      passedCount: number;
+      totalCount: number;
+      results: Array<{ errorKind?: string }>;
+    };
+    expect(syntaxFailJson.passedCount).toBe(0);
+    expect(syntaxFailJson.totalCount).toBe(2);
+    expect(syntaxFailJson.results).toHaveLength(2);
+    expect(syntaxFailJson.results.every((r) => r.errorKind === 'compile')).toBe(true);
   }, 30000);
 });

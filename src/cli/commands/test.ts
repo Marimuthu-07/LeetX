@@ -327,7 +327,22 @@ export function registerTestCommand(program: Command): void {
         console.log(chalk.dim(`  Compiled in ${result.compileDurationMs}ms`));
       }
 
-      for (const item of result.results) {
+      for (let i = 0; i < result.results.length; i += 1) {
+        const item = result.results[i]!;
+        if (item.errorKind === 'compile') {
+          const errorText =
+            item.errorMessage?.trimEnd() || item.stderr.trimEnd() || 'Compilation failed';
+          const lines = errorText.split('\n');
+          console.log(chalk.red(`  compile: ${lines[0]}`));
+          for (const extraLine of lines.slice(1)) {
+            console.log(chalk.red(`    ${extraLine}`));
+          }
+          const notRunCount = result.results.length - i;
+          console.log(
+            chalk.yellow(`  ${notRunCount} test ${notRunCount === 1 ? 'case' : 'cases'} not run.`),
+          );
+          break;
+        }
         const badge = item.passed ? chalk.green('[PASS]') : chalk.red('[FAIL]');
         const label = item.name ? `${item.caseId} (${item.name})` : item.caseId;
         console.log(`  ${badge} ${label} (${item.durationMs}ms)`);

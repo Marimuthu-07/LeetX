@@ -698,25 +698,42 @@ export class LeetxTestRunner implements TestRunner {
         },
       });
 
-      caseResults.push(
-        classifyCaseExecutionResult({
-          testCase,
-          proc,
-          parsedResult,
-          nonce,
-          timeoutMs,
-          signature,
-          entryFileName,
-          userCopiedBasename,
-          tempPaths: {
-            copiedSolutionPath: ws.copiedSolutionPath,
-            srcDir: ws.srcDir,
-            tempDir: ws.tempDir,
-          },
-          languageDisplayName,
-          classifyHarnessFailure: adapter.classifyHarnessFailure?.bind(adapter),
-        }),
-      );
+      const caseResult = classifyCaseExecutionResult({
+        testCase,
+        proc,
+        parsedResult,
+        nonce,
+        timeoutMs,
+        signature,
+        entryFileName,
+        userCopiedBasename,
+        tempPaths: {
+          copiedSolutionPath: ws.copiedSolutionPath,
+          srcDir: ws.srcDir,
+          tempDir: ws.tempDir,
+        },
+        languageDisplayName,
+        classifyHarnessFailure: adapter.classifyHarnessFailure?.bind(adapter),
+      });
+      caseResults.push(caseResult);
+
+      if (caseResult.errorKind === 'compile') {
+        for (let j = i + 1; j < cases.length; j += 1) {
+          const remainingCase = cases[j]!;
+          caseResults.push({
+            caseId: remainingCase.id,
+            name: remainingCase.name,
+            passed: false,
+            expected: remainingCase.expected,
+            stdout: '',
+            stderr: caseResult.stderr,
+            durationMs: 0,
+            errorKind: 'compile',
+            errorMessage: caseResult.errorMessage,
+          });
+        }
+        break;
+      }
     }
 
     return caseResults;
