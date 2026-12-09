@@ -130,6 +130,8 @@ describe('leetx test run CLI integration (Java)', () => {
     );
     const failRun = await runCli(['test', 'run', '1'], ws);
     expect(failRun.exitCode).toBe(1);
+    expect(failRun.stdout).toContain('Compiled in');
+    expect(failRun.stdout).not.toContain('Compilation failed');
     expect(failRun.stdout).toContain('[FAIL]');
     expect(failRun.stdout).toContain('0/1 passed');
 
@@ -145,6 +147,8 @@ describe('leetx test run CLI integration (Java)', () => {
     );
     const compileFailRun = await runCli(['test', 'run', '1'], ws);
     expect(compileFailRun.exitCode).toBe(1);
+    expect(compileFailRun.stdout).toContain('Compilation failed');
+    expect(compileFailRun.stdout).not.toContain('Compiled in');
     expect(compileFailRun.stdout.match(/Solution\.java:3: error:/g)).toHaveLength(1);
     expect(compileFailRun.stdout).toContain('2 test cases not run.');
     expect(compileFailRun.stdout).toContain('0/2 passed');

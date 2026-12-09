@@ -323,7 +323,10 @@ export function registerTestCommand(program: Command): void {
           `Test Run: #${result.problemId} [${result.approachName} / ${result.languageId}] (${result.suiteKind})`,
         ),
       );
-      if (result.compileDurationMs !== undefined) {
+      const hasCompileFailure = result.results.some((item) => item.errorKind === 'compile');
+      if (hasCompileFailure) {
+        console.log(chalk.red('  Compilation failed'));
+      } else if (result.compileDurationMs !== undefined) {
         console.log(chalk.dim(`  Compiled in ${result.compileDurationMs}ms`));
       }
 

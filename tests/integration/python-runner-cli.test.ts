@@ -162,6 +162,8 @@ describe('leetx test run CLI integration (Python 3)', () => {
     );
     const syntaxFailRun = await runCli(['test', 'run', '1', '-l', 'python3'], ws);
     expect(syntaxFailRun.exitCode).toBe(1);
+    expect(syntaxFailRun.stdout).toContain('Compilation failed');
+    expect(syntaxFailRun.stdout).not.toContain('Compiled in');
     expect(syntaxFailRun.stdout.match(/SyntaxError/g)).toHaveLength(1);
     expect(syntaxFailRun.stdout).toContain('2 test cases not run.');
     expect(syntaxFailRun.stdout).toContain('0/2 passed');
