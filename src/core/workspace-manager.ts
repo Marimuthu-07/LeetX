@@ -248,6 +248,19 @@ export class WorkspaceManager {
     }
 
     await this.storage.writeConfig(validated.data);
+    if (key === 'defaultLanguage') {
+      try {
+        const state = await this.storage.readState();
+        await this.storage.writeState({
+          ...state,
+          activeLanguage: validated.data.defaultLanguage,
+          updatedAt: now,
+        });
+      } catch (error) {
+        await this.storage.writeConfig(current).catch(() => {});
+        throw error;
+      }
+    }
     if (key === 'directories.problemsDir') {
       await ensureDir(getProblemsRootDir(this.workspaceRoot, validated.data));
     }

@@ -11,6 +11,7 @@ import {
   UnsupportedLanguageError,
 } from '../../src/core/errors.js';
 import { SUPPORTED_LANGUAGES } from '../../src/languages/catalog.js';
+import { ApproachManager } from '../../src/core/approach-manager.js';
 import { ProblemManager } from '../../src/core/problem-manager.js';
 import { WorkspaceManager } from '../../src/core/workspace-manager.js';
 import { pathExists } from '../../src/storage/atomic-fs.js';
@@ -256,5 +257,50 @@ describe('WorkspaceManager & ProblemManager', () => {
       false,
     );
     expect((await storage.readState()).activeProblemId).toBeNull();
+  });
+
+  it('syncs state.activeLanguage on defaultLanguage change (with alias and divergence) and rolls back config on state write failure', async () => {
+    const root = await makeTempWorkspace();
+    const storage = new JsonStorageBackend(root);
+    const workspace = new WorkspaceManager(root, storage);
+    const problems = new ProblemManager(root, storage);
+    const approaches = new ApproachManager(storage, problems);
+
+    const init = await workspace.initWorkspace({ defaultLanguage: 'java' });
+    expect(init.config.defaultLanguage).toBe('java');
+    expect((await storage.readState()).activeLanguage).toBe('java');
+
+    await problems.pickProblem({ id: 1, title: 'Two Sum' });
+    await approaches.addApproach({ problemIdentifier: 1, name: 'hashmap', language: 'java' });
+    await approaches.addApproach({ problemIdentifier: 1, name: 'hashmap', language: 'python3' });
+    await approaches.addApproach({ problemIdentifier: 1, name: 'hashmap', language: 'cpp' });
+
+    // Diverge state.activeLanguage explicitly to cpp while defaultLanguage is still java
+    await approaches.activateContext(1, 'hashmap', 'cpp');
+    expect((await storage.readState()).activeLanguage).toBe('cpp');
+
+    // Setting defaultLanguage with an alias ("py") overrides even a diverged activeLanguage
+    const updated = await workspace.setConfigValue('defaultLanguage', 'py');
+    expect(updated.defaultLanguage).toBe('python3');
+    expect((await storage.readState()).activeLanguage).toBe('python3');
+
+    const resolved = await approaches.resolveSolutionFile({
+      problemIdentifier: 1,
+      approachName: 'hashmap',
+    });
+    expect(resolved.language.id).toBe('python3');
+
+    // Roll back config.json if updating state.json fails
+    const spyState = vi
+      .spyOn(storage, 'writeState')
+      .mockRejectedValueOnce(new Error('Simulated state write error'));
+
+    await expect(workspace.setConfigValue('defaultLanguage', 'c++')).rejects.toThrow(
+      'Simulated state write error',
+    );
+    spyState.mockRestore();
+
+    expect((await storage.readConfig()).defaultLanguage).toBe('python3');
+    expect((await storage.readState()).activeLanguage).toBe('python3');
   });
 });

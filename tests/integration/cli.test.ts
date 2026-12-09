@@ -276,6 +276,27 @@ describe('leetx CLI integration (built dist/cli/index.js)', () => {
     expect(normLang.exitCode).toBe(0);
     const getNormLang = await runCli(['config', 'get', 'defaultLanguage'], ws);
     expect(getNormLang.stdout.trim()).toBe('python3');
+    const stateAfterNormLang = JSON.parse(
+      await readFile(path.join(ws, '.leetx', 'state.json'), 'utf8'),
+    ) as { activeLanguage: string | null };
+    expect(stateAfterNormLang.activeLanguage).toBe('python3');
+
+    // Diverge activeLanguage to java via edit, then set defaultLanguage to python3 again and verify edit --print-path uses python3
+    const switchToJava = await runCli(['edit', '1', '--approach', 'hashmap', '--lang', 'java'], ws);
+    expect(switchToJava.exitCode).toBe(0);
+    const stateDiverged = JSON.parse(
+      await readFile(path.join(ws, '.leetx', 'state.json'), 'utf8'),
+    ) as { activeLanguage: string | null };
+    expect(stateDiverged.activeLanguage).toBe('java');
+
+    const setPyAgain = await runCli(['config', 'set', 'defaultLanguage', 'py'], ws);
+    expect(setPyAgain.exitCode).toBe(0);
+    const editDefaultAfterSet = await runCli(
+      ['edit', '1', '--approach', 'hashmap', '--print-path'],
+      ws,
+    );
+    expect(editDefaultAfterSet.exitCode).toBe(0);
+    expect(editDefaultAfterSet.stdout.trim()).toContain(path.join('hashmap', 'python3', 'solution.py'));
 
     const badDir = await runCli(['config', 'set', 'directories.problemsDir', '../bad'], ws);
     expect(badDir.exitCode).toBe(1);
