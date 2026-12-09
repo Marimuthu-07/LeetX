@@ -19,10 +19,12 @@ import {
 } from './errors.js';
 import type { ProblemManager } from './problem-manager.js';
 import {
+  isMutableSignatureType,
   parseSignatureParams,
   validateMethodName,
   validateSignatureMutates,
   validateTypeExpression,
+  validateValueForSignatureType,
 } from './signature-parser.js';
 
 export type TestSuiteKind = 'examples' | 'custom';
@@ -180,16 +182,48 @@ export class TestCaseManager {
 
     let warning: string | undefined;
     if (problem.signature) {
-      if (parsedArgs.length !== problem.signature.params.length) {
-        const expectedParams = problem.signature.params
+      const signature = problem.signature;
+      if (parsedArgs.length !== signature.params.length) {
+        const expectedParams = signature.params
           .map((p) => `${p.name}:${p.type}`)
           .join(', ');
         throw new ConfigValidationError(
-          `Argument count mismatch for #${problem.id} ${problem.signature.methodName}(${expectedParams}): expected ${problem.signature.params.length} argument(s), got ${parsedArgs.length}.`,
+          `Argument count mismatch for #${problem.id} ${signature.methodName}(${expectedParams}): expected ${signature.params.length} argument(s), got ${parsedArgs.length}.`,
         );
       }
+
+      if (signature.kind === 'function') {
+        for (let i = 0; i < signature.params.length; i += 1) {
+          const param = signature.params[i]!;
+          validateValueForSignatureType(
+            parsedArgs[i],
+            param.type,
+            `argument "${param.name}" (${param.type})`,
+          );
+        }
+
+        if (signature.returnType === 'void') {
+          const mutatedParam =
+            signature.mutates !== undefined
+              ? signature.params.find((p) => p.name === signature.mutates)
+              : signature.params.find((p) => isMutableSignatureType(p.type));
+          if (mutatedParam) {
+            validateValueForSignatureType(
+              parsedExpected,
+              mutatedParam.type,
+              `expected value (mutated "${mutatedParam.name}": ${mutatedParam.type})`,
+            );
+          }
+        } else {
+          validateValueForSignatureType(
+            parsedExpected,
+            signature.returnType,
+            `expected value (${signature.returnType})`,
+          );
+        }
+      }
     } else {
-      warning = `Problem #${problem.id} has no signature set; argument count was not validated. Run "leetx signature set ${problem.id} ..." to configure it.`;
+      warning = `Problem #${problem.id} has no signature set; argument count and types were not validated. Run "leetx signature set ${problem.id} ..." to configure it.`;
     }
 
     const suiteKind: TestSuiteKind = input.suite ?? 'examples';

@@ -350,4 +350,165 @@ describe('TestCaseManager (signature & test cases)', () => {
     expect(listed.examples.map((c) => c.id)).toEqual(['ex-4']);
     expect(listed.custom.map((c) => c.id)).toEqual(['cu-1']);
   });
+
+  it('validates argument types, nested arrays/lists, integer ranges, and expected return types without writing invalid cases', async () => {
+    const { storage, problems, tests } = await makeTempWorkspace();
+    const config = await storage.readConfig();
+    const { problemDir } = await problems.resolveProblem(1);
+    const subdirs = resolveProblemSubdirs(problemDir, config.directories);
+
+    // 1. Nested arrays & lists + 32-bit int range
+    await tests.setProblemSignature({
+      problemIdentifier: 1,
+      methodName: 'solveNested',
+      params: 'grid:int[][],groups:List<List<Integer>>,limit:int',
+      returnType: 'List<String>',
+    });
+
+    const validNested = await tests.addTestCase({
+      problemIdentifier: 1,
+      argsJson: JSON.stringify([[[1, -2147483648], [2147483647]], [[1, 2], []], 42]),
+      expectedJson: JSON.stringify(['ok', null]),
+      suite: 'custom',
+    });
+    expect(validNested.testCase.id).toBe('cu-1');
+
+    const invalidCases: Array<{ argsJson: string; expectedJson: string; desc: string }> = [
+      {
+        desc: 'non-array for int[][]',
+        argsJson: JSON.stringify([123, [[1]], 1]),
+        expectedJson: JSON.stringify(['ok']),
+      },
+      {
+        desc: '1D array instead of 2D int[][]',
+        argsJson: JSON.stringify([[1, 2], [[1]], 1]),
+        expectedJson: JSON.stringify(['ok']),
+      },
+      {
+        desc: 'float inside nested List<List<Integer>>',
+        argsJson: JSON.stringify([[[1]], [[1.5]], 1]),
+        expectedJson: JSON.stringify(['ok']),
+      },
+      {
+        desc: '32-bit int overflow (> 2147483647)',
+        argsJson: JSON.stringify([[[1]], [[1]], 2147483648]),
+        expectedJson: JSON.stringify(['ok']),
+      },
+      {
+        desc: '32-bit int underflow (< -2147483648)',
+        argsJson: JSON.stringify([[[-2147483649]], [[1]], 1]),
+        expectedJson: JSON.stringify(['ok']),
+      },
+      {
+        desc: 'expected value wrong type for List<String>',
+        argsJson: JSON.stringify([[[1]], [[1]], 1]),
+        expectedJson: JSON.stringify([123]),
+      },
+      {
+        desc: 'expected value scalar instead of array',
+        argsJson: JSON.stringify([[[1]], [[1]], 1]),
+        expectedJson: JSON.stringify('ok'),
+      },
+    ];
+
+    for (const bad of invalidCases) {
+      await expect(
+        tests.addTestCase({
+          problemIdentifier: 1,
+          argsJson: bad.argsJson,
+          expectedJson: bad.expectedJson,
+          suite: 'custom',
+        }),
+        bad.desc,
+      ).rejects.toThrow(ConfigValidationError);
+    }
+
+    // Verify invalid attempts did not write or bump lastCaseNumber
+    const customSuite = await storage.readTestCases(subdirs.testsDir, 'custom');
+    expect(customSuite.cases.map((c) => c.id)).toEqual(['cu-1']);
+    expect(customSuite.lastCaseNumber).toBe(1);
+
+    // 2. long safe integer range, double + special tags, char, boolean
+    await tests.setProblemSignature({
+      problemIdentifier: 1,
+      methodName: 'checkScalars',
+      params: 'big:long,ratio:double,ch:char,flag:boolean',
+      returnType: 'long',
+      overwrite: true,
+    });
+
+    await expect(
+      tests.addTestCase({
+        problemIdentifier: 1,
+        argsJson: JSON.stringify([Number.MAX_SAFE_INTEGER, '__LEETX_NAN__', 'a', true]),
+        expectedJson: JSON.stringify(-9007199254740991),
+      }),
+    ).resolves.toMatchObject({ suiteKind: 'examples' });
+
+    await expect(
+      tests.addTestCase({
+        problemIdentifier: 1,
+        argsJson: JSON.stringify([9007199254740992, 1.5, 'a', true]),
+        expectedJson: JSON.stringify(1),
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+
+    await expect(
+      tests.addTestCase({
+        problemIdentifier: 1,
+        argsJson: JSON.stringify([1, 1.5, 'ab', true]),
+        expectedJson: JSON.stringify(1),
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+
+    await expect(
+      tests.addTestCase({
+        problemIdentifier: 1,
+        argsJson: JSON.stringify([1, 1.5, 'a', 'true']),
+        expectedJson: JSON.stringify(1),
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+
+    await expect(
+      tests.addTestCase({
+        problemIdentifier: 1,
+        argsJson: JSON.stringify([1, 'not-a-number', 'a', true]),
+        expectedJson: JSON.stringify(1),
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+
+    await expect(
+      tests.addTestCase({
+        problemIdentifier: 1,
+        argsJson: JSON.stringify([1, 1.5, 'a', true]),
+        expectedJson: JSON.stringify(1.25),
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+
+    // 3. void return checks expected against mutated parameter type
+    await tests.setProblemSignature({
+      problemIdentifier: 1,
+      methodName: 'reverseChars',
+      params: 'n:int,s:char[]',
+      returnType: 'void',
+      mutates: 's',
+      overwrite: true,
+    });
+
+    await expect(
+      tests.addTestCase({
+        problemIdentifier: 1,
+        argsJson: JSON.stringify([2, ['a', 'b']]),
+        expectedJson: JSON.stringify(['b', 'a']),
+      }),
+    ).resolves.toMatchObject({ suiteKind: 'examples' });
+
+    await expect(
+      tests.addTestCase({
+        problemIdentifier: 1,
+        argsJson: JSON.stringify([2, ['a', 'b']]),
+        expectedJson: JSON.stringify(['too-long']),
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+  });
 });

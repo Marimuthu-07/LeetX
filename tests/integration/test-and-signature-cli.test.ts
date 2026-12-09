@@ -158,6 +158,28 @@ describe('leetx test and signature CLI integration (non-TTY)', () => {
     );
     expect(badArgCount.exitCode).toBe(1);
 
+    // Wrong arg type, integer overflow, and wrong expected return type fail without writing
+    const badArgType = await runCli(
+      ['test', 'add', '1', '--args', '[["not-an-int"],9]', '--expected', '[0,1]'],
+      ws,
+    );
+    expect(badArgType.exitCode).toBe(1);
+    expect(badArgType.stderr).toContain('CONFIG_VALIDATION_ERROR');
+
+    const badIntRange = await runCli(
+      ['test', 'add', '1', '--args', '[[1,2],2147483648]', '--expected', '[0,1]'],
+      ws,
+    );
+    expect(badIntRange.exitCode).toBe(1);
+    expect(badIntRange.stderr).toContain('CONFIG_VALIDATION_ERROR');
+
+    const badExpectedType = await runCli(
+      ['test', 'add', '1', '--args', '[[1,2],3]', '--expected', '123'],
+      ws,
+    );
+    expect(badExpectedType.exitCode).toBe(1);
+    expect(badExpectedType.stderr).toContain('CONFIG_VALIDATION_ERROR');
+
     // Invalid JSON includes offending text in stderr
     const badJson = await runCli(
       ['test', 'add', '1', '--args', '{bad-json-input', '--expected', '[0,1]'],

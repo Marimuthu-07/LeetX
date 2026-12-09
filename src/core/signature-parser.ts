@@ -214,3 +214,162 @@ export function validateSignatureMutates(
 
   return undefined;
 }
+
+const INT32_MIN = -2_147_483_648;
+const INT32_MAX = 2_147_483_647;
+const SPECIAL_FLOAT_TAG_SET = new Set(['__LEETX_NAN__', '__LEETX_INF__', '__LEETX_NEG_INF__']);
+
+function extractListInnerType(type: string): string | undefined {
+  if (!type.startsWith('List<') || !type.endsWith('>')) {
+    return undefined;
+  }
+  let depth = 0;
+  for (let i = 4; i < type.length; i += 1) {
+    if (type[i] === '<') {
+      depth += 1;
+    } else if (type[i] === '>') {
+      depth -= 1;
+      if (depth === 0) {
+        return i === type.length - 1 ? type.slice(5, -1).trim() : undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+function validateInt32(value: unknown, context: string): void {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new ConfigValidationError(`Invalid ${context}: expected an integer, got ${JSON.stringify(value)}.`);
+  }
+  if (value < INT32_MIN || value > INT32_MAX) {
+    throw new ConfigValidationError(
+      `Invalid ${context}: integer ${value} is outside 32-bit signed int range [${INT32_MIN}, ${INT32_MAX}].`,
+    );
+  }
+}
+
+function validateSafeLong(value: unknown, context: string): void {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+    throw new ConfigValidationError(
+      `Invalid ${context}: expected a safe integer within ±${Number.MAX_SAFE_INTEGER}, got ${JSON.stringify(value)}.`,
+    );
+  }
+}
+
+function validateDouble(value: unknown, context: string): void {
+  if (typeof value === 'string' && SPECIAL_FLOAT_TAG_SET.has(value)) {
+    return;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new ConfigValidationError(
+      `Invalid ${context}: expected a finite number (or __LEETX_NAN__ / __LEETX_INF__ / __LEETX_NEG_INF__), got ${JSON.stringify(value)}.`,
+    );
+  }
+}
+
+/**
+ * Validates a JSON test case value (argument or expected return) against a signature type expression.
+ * Supports primitives, 1D/nested arrays and `List<...>` types, `ListNode`, and `TreeNode`;
+ * unrecognized custom types (e.g. `Map<...>`) are left unchecked.
+ */
+export function validateValueForSignatureType(
+  value: unknown,
+  rawType: string,
+  context: string,
+): void {
+  const type = rawType.trim();
+
+  if (type.endsWith('[]')) {
+    if (!Array.isArray(value)) {
+      throw new ConfigValidationError(
+        `Invalid ${context}: expected an array for "${type}", got ${JSON.stringify(value)}.`,
+      );
+    }
+    const elementType = type.slice(0, -2).trim();
+    for (let i = 0; i < value.length; i += 1) {
+      validateValueForSignatureType(value[i], elementType, `${context}[${i}]`);
+    }
+    return;
+  }
+
+  const listInner = extractListInnerType(type);
+  if (listInner !== undefined) {
+    if (!Array.isArray(value)) {
+      throw new ConfigValidationError(
+        `Invalid ${context}: expected an array for "${type}", got ${JSON.stringify(value)}.`,
+      );
+    }
+    for (let i = 0; i < value.length; i += 1) {
+      validateValueForSignatureType(value[i], listInner, `${context}[${i}]`);
+    }
+    return;
+  }
+
+  switch (type) {
+    case 'int':
+    case 'Integer':
+      validateInt32(value, context);
+      return;
+    case 'long':
+    case 'Long':
+      validateSafeLong(value, context);
+      return;
+    case 'double':
+    case 'Double':
+      validateDouble(value, context);
+      return;
+    case 'boolean':
+    case 'Boolean':
+      if (typeof value !== 'boolean') {
+        throw new ConfigValidationError(
+          `Invalid ${context}: expected a boolean, got ${JSON.stringify(value)}.`,
+        );
+      }
+      return;
+    case 'char':
+    case 'Character':
+      if (typeof value !== 'string' || value.length !== 1) {
+        throw new ConfigValidationError(
+          `Invalid ${context}: expected a single-character string for "${type}", got ${JSON.stringify(value)}.`,
+        );
+      }
+      return;
+    case 'String':
+      if (value !== null && typeof value !== 'string') {
+        throw new ConfigValidationError(
+          `Invalid ${context}: expected a string or null for "String", got ${JSON.stringify(value)}.`,
+        );
+      }
+      return;
+    case 'ListNode':
+      if (value === null) {
+        return;
+      }
+      if (!Array.isArray(value)) {
+        throw new ConfigValidationError(
+          `Invalid ${context}: expected an integer array or null for "ListNode", got ${JSON.stringify(value)}.`,
+        );
+      }
+      for (let i = 0; i < value.length; i += 1) {
+        validateInt32(value[i], `${context}[${i}]`);
+      }
+      return;
+    case 'TreeNode':
+      if (value === null) {
+        return;
+      }
+      if (!Array.isArray(value)) {
+        throw new ConfigValidationError(
+          `Invalid ${context}: expected a level-order array or null for "TreeNode", got ${JSON.stringify(value)}.`,
+        );
+      }
+      for (let i = 0; i < value.length; i += 1) {
+        if (value[i] !== null) {
+          validateInt32(value[i], `${context}[${i}]`);
+        }
+      }
+      return;
+    default:
+      return;
+  }
+}
