@@ -1,4 +1,9 @@
-import { CURRENT_SCHEMA_VERSION } from '../config/defaults.js';
+import path from 'node:path';
+import {
+  CURRENT_SCHEMA_VERSION,
+  CUSTOM_TEST_FILE_NAME,
+  EXAMPLES_TEST_FILE_NAME,
+} from '../config/defaults.js';
 import {
   ComparisonModeSchema,
   ProblemMetadataSchema,
@@ -10,6 +15,7 @@ import {
   type ProblemSignature,
   type TestCaseInput,
 } from '../config/schema.js';
+import { resolveRealLockKey, withInProcessLock } from '../storage/atomic-fs.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
 import { resolveProblemSubdirs } from '../utils/paths.js';
 import {
@@ -79,6 +85,11 @@ const SUITE_PREFIX: Record<TestSuiteKind, string> = {
   custom: 'cu',
 };
 
+const SUITE_FILE_NAME: Record<TestSuiteKind, string> = {
+  examples: EXAMPLES_TEST_FILE_NAME,
+  custom: CUSTOM_TEST_FILE_NAME,
+};
+
 function parseJsonWithContext(raw: string, label: string): unknown {
   try {
     return JSON.parse(raw);
@@ -113,6 +124,14 @@ export class TestCaseManager {
   constructor(storage: StorageBackend, problemManager: ProblemManager) {
     this.storage = storage;
     this.problemManager = problemManager;
+  }
+
+  private async resolveSuiteLockKey(testsDir: string, suiteKind: TestSuiteKind): Promise<string> {
+    const realTestsDir = await resolveRealLockKey(testsDir);
+    const suiteFilePath = await resolveRealLockKey(
+      path.join(realTestsDir, SUITE_FILE_NAME[suiteKind]),
+    );
+    return `test-suite:${suiteFilePath}`;
   }
 
   async setProblemSignature(input: SetSignatureInput): Promise<SetSignatureResult> {
@@ -229,42 +248,46 @@ export class TestCaseManager {
     const suiteKind: TestSuiteKind = input.suite ?? 'examples';
     const prefix = SUITE_PREFIX[suiteKind];
     const subdirs = resolveProblemSubdirs(problemDir, config.directories);
-    const suiteFile = await this.storage.readTestCases(subdirs.testsDir, suiteKind);
+    const lockKey = await this.resolveSuiteLockKey(subdirs.testsDir, suiteKind);
 
-    const highWaterMark = Math.max(
-      suiteFile.lastCaseNumber ?? 0,
-      getMaxSequenceNumber(suiteFile.cases, prefix),
-    );
-    const nextNumber = highWaterMark + 1;
-    const nextId = `${prefix}-${nextNumber}`;
+    return withInProcessLock(lockKey, async () => {
+      const suiteFile = await this.storage.readTestCases(subdirs.testsDir, suiteKind);
 
-    if (suiteFile.cases.some((c) => c.id === nextId)) {
-      throw new ConflictError(`Duplicate test case ID "${nextId}" in ${suiteKind} suite.`);
-    }
+      const highWaterMark = Math.max(
+        suiteFile.lastCaseNumber ?? 0,
+        getMaxSequenceNumber(suiteFile.cases, prefix),
+      );
+      const nextNumber = highWaterMark + 1;
+      const nextId = `${prefix}-${nextNumber}`;
 
-    const cleanName = input.name?.trim();
-    const newCase = TestCaseSchema.parse({
-      id: nextId,
-      name: cleanName ? cleanName : undefined,
-      args: parsedArgs,
-      expected: parsedExpected,
-      comparisonMode: modeCheck.data,
+      if (suiteFile.cases.some((c) => c.id === nextId)) {
+        throw new ConflictError(`Duplicate test case ID "${nextId}" in ${suiteKind} suite.`);
+      }
+
+      const cleanName = input.name?.trim();
+      const newCase = TestCaseSchema.parse({
+        id: nextId,
+        name: cleanName ? cleanName : undefined,
+        args: parsedArgs,
+        expected: parsedExpected,
+        comparisonMode: modeCheck.data,
+      });
+
+      const updatedSuite = TestSuiteFileSchema.parse({
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        lastCaseNumber: nextNumber,
+        cases: [...suiteFile.cases, newCase],
+      });
+
+      await this.storage.writeTestCases(subdirs.testsDir, suiteKind, updatedSuite);
+
+      return {
+        problem,
+        suiteKind,
+        testCase: newCase,
+        warning,
+      };
     });
-
-    const updatedSuite = TestSuiteFileSchema.parse({
-      schemaVersion: CURRENT_SCHEMA_VERSION,
-      lastCaseNumber: nextNumber,
-      cases: [...suiteFile.cases, newCase],
-    });
-
-    await this.storage.writeTestCases(subdirs.testsDir, suiteKind, updatedSuite);
-
-    return {
-      problem,
-      suiteKind,
-      testCase: newCase,
-      warning,
-    };
   }
 
   async listTestCases(
@@ -335,32 +358,37 @@ export class TestCaseManager {
       input.suite,
     );
     const subdirs = resolveProblemSubdirs(located.problemDir, config.directories);
-    const suiteFile = await this.storage.readTestCases(subdirs.testsDir, located.suiteKind);
-    const prefix = SUITE_PREFIX[located.suiteKind];
+    const lockKey = await this.resolveSuiteLockKey(subdirs.testsDir, located.suiteKind);
 
-    // Preserve monotonic high-water mark so removed IDs are never reused.
-    const preservedHighWater = Math.max(
-      suiteFile.lastCaseNumber ?? 0,
-      getMaxSequenceNumber(suiteFile.cases, prefix),
-    );
+    return withInProcessLock(lockKey, async () => {
+      const suiteFile = await this.storage.readTestCases(subdirs.testsDir, located.suiteKind);
+      const prefix = SUITE_PREFIX[located.suiteKind];
 
-    const remainingCases = suiteFile.cases.filter((c) => c.id !== input.caseId);
-    if (remainingCases.length === suiteFile.cases.length) {
-      throw new TestCaseNotFoundError(located.problem.id, input.caseId);
-    }
+      // Preserve monotonic high-water mark so removed IDs are never reused.
+      const preservedHighWater = Math.max(
+        suiteFile.lastCaseNumber ?? 0,
+        getMaxSequenceNumber(suiteFile.cases, prefix),
+      );
 
-    const updatedSuite = TestSuiteFileSchema.parse({
-      schemaVersion: CURRENT_SCHEMA_VERSION,
-      lastCaseNumber: preservedHighWater,
-      cases: remainingCases,
+      const removedCase = suiteFile.cases.find((c) => c.id === input.caseId);
+      if (!removedCase) {
+        throw new TestCaseNotFoundError(located.problem.id, input.caseId);
+      }
+      const remainingCases = suiteFile.cases.filter((c) => c.id !== input.caseId);
+
+      const updatedSuite = TestSuiteFileSchema.parse({
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        lastCaseNumber: preservedHighWater,
+        cases: remainingCases,
+      });
+
+      await this.storage.writeTestCases(subdirs.testsDir, located.suiteKind, updatedSuite);
+
+      return {
+        problem: located.problem,
+        suiteKind: located.suiteKind,
+        removedCase,
+      };
     });
-
-    await this.storage.writeTestCases(subdirs.testsDir, located.suiteKind, updatedSuite);
-
-    return {
-      problem: located.problem,
-      suiteKind: located.suiteKind,
-      removedCase: located.testCase,
-    };
   }
 }
