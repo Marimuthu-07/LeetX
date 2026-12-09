@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { ApproachManager } from '../core/approach-manager.js';
 import { ProblemManager } from '../core/problem-manager.js';
+import { SetupManager } from '../core/setup-manager.js';
 import { SubmissionManager } from '../core/submission-manager.js';
 import { TestCaseManager } from '../core/test-case-manager.js';
 import { WorkspaceManager } from '../core/workspace-manager.js';
@@ -20,6 +21,7 @@ export interface CliContext {
   readonly approachManager: ApproachManager;
   readonly submissionManager: SubmissionManager;
   readonly testCaseManager: TestCaseManager;
+  readonly setupManager: SetupManager;
   readonly testRunner: LeetxTestRunner;
 }
 
@@ -32,6 +34,12 @@ export function createCliContext(workspaceRoot?: string): CliContext {
   const approachManager = new ApproachManager(storage, problemManager);
   const submissionManager = new SubmissionManager(storage, problemManager, approachManager);
   const testCaseManager = new TestCaseManager(storage, problemManager);
+  const setupManager = new SetupManager({
+    workspaceRoot: resolvedRoot,
+    storage,
+    problemManager,
+    testCaseManager,
+  });
   const testRunner = new LeetxTestRunner({
     storage,
     problemManager,
@@ -49,6 +57,7 @@ export function createCliContext(workspaceRoot?: string): CliContext {
     approachManager,
     submissionManager,
     testCaseManager,
+    setupManager,
     testRunner,
   };
 }
