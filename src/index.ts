@@ -19,6 +19,7 @@ export * from './languages/catalog.js';
 export * from './languages/language.interface.js';
 export * from './languages/registry.js';
 export * from './providers/paste-parser.js';
+export * from './providers/provider-registry.js';
 export * from './providers/provider.interface.js';
 export * from './storage/atomic-fs.js';
 export * from './storage/json-storage.js';

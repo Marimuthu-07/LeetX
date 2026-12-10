@@ -237,3 +237,44 @@ export class TestCaseNotFoundError extends LeetxError {
     super('TEST_CASE_NOT_FOUND', `Test case "${caseId}" was not found for problem #${problemId}.`);
   }
 }
+
+export class ProviderNotFoundError extends LeetxError {
+  readonly providerId: string;
+
+  constructor(providerId: string) {
+    super('PROVIDER_NOT_FOUND', `Provider "${providerId}" is not registered.`);
+    this.providerId = providerId;
+  }
+}
+
+export class DuplicateProviderError extends ConflictError {
+  readonly providerId: string;
+
+  constructor(providerId: string) {
+    super(`Provider "${providerId}" is already registered.`, 'DUPLICATE_PROVIDER');
+    this.providerId = providerId;
+  }
+}
+
+export class ProviderCapabilityError extends LeetxError {
+  readonly providerId: string;
+  readonly capability: string;
+
+  constructor(providerId: string, capability: string, message?: string) {
+    super(
+      'PROVIDER_CAPABILITY_UNSUPPORTED',
+      message ?? `Provider "${providerId}" does not support capability "${capability}".`,
+    );
+    this.providerId = providerId;
+    this.capability = capability;
+  }
+}
+
+export class ProviderConfigurationError extends LeetxError {
+  readonly providerId?: string | undefined;
+
+  constructor(message: string, providerId?: string, cause?: unknown) {
+    super('PROVIDER_CONFIGURATION_ERROR', message, 1, cause);
+    this.providerId = providerId;
+  }
+}
