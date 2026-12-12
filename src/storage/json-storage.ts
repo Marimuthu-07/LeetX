@@ -56,6 +56,43 @@ import type {
 const TestResultsArraySchema = z.array(TestRunRecordSchema);
 
 const STAGED_APPROACH_DIR_REGEX = /^\.staging-([a-z0-9]+(?:-[a-z0-9]+)*)-([0-9a-f]{32})$/;
+const PROBLEM_DIR_NUMERIC_PREFIX_REGEX = /^(\d+)-/;
+
+export interface DirectoryIdMismatch {
+  readonly problemDir: string;
+  readonly dirName: string;
+  readonly directoryId: number;
+  readonly metadataId: number;
+}
+
+export interface ProblemDirectoryIntegrityReport {
+  readonly records: readonly StoredProblemRecord[];
+  readonly directoryMismatches: readonly DirectoryIdMismatch[];
+  readonly legacyNoncanonicalDirectories: readonly string[];
+}
+
+export function parseProblemDirectoryPrefixId(dirName: string): number | null {
+  const match = PROBLEM_DIR_NUMERIC_PREFIX_REGEX.exec(dirName);
+  if (!match?.[1]) {
+    return null;
+  }
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function assertProblemDirectoryIdConsistent(
+  problemDir: string,
+  metadata: ProblemMetadata,
+): void {
+  const dirName = path.basename(problemDir);
+  const directoryId = parseProblemDirectoryPrefixId(dirName);
+  if (directoryId !== null && directoryId !== metadata.id) {
+    throw new ConflictError(
+      `Problem directory "${dirName}" has ID prefix #${directoryId}, which disagrees with metadata workspace ID #${metadata.id}. Refusing to modify mismatched problem records.`,
+      'PROBLEM_IDENTITY_MISMATCH',
+    );
+  }
+}
 
 export class JsonStorageBackend implements StorageBackend {
   readonly backendName = 'json';
@@ -126,7 +163,9 @@ export class JsonStorageBackend implements StorageBackend {
     }
 
     const entries = await readdir(problemsRootDir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
     const records: StoredProblemRecord[] = [];
+    const seenById = new Map<number, StoredProblemRecord>();
 
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) {
@@ -138,11 +177,52 @@ export class JsonStorageBackend implements StorageBackend {
         continue;
       }
       const metadata = await this.readProblem(problemDir);
-      records.push({ problemDir, metadata });
+      const existing = seenById.get(metadata.id);
+      if (existing) {
+        throw new ConflictError(
+          `Duplicate workspace problem ID #${metadata.id} found in directories "${path.basename(existing.problemDir)}" and "${entry.name}".`,
+          'DUPLICATE_PROBLEM_ID',
+        );
+      }
+
+      const record: StoredProblemRecord = { problemDir, metadata };
+      seenById.set(metadata.id, record);
+      records.push(record);
     }
 
     records.sort((a, b) => a.metadata.id - b.metadata.id);
     return records;
+  }
+
+  /**
+   * Audits problem directory names against validated `problem.json` workspace IDs without
+   * renaming, migrating, or rejecting legacy noncanonical directories during reads.
+   */
+  async inspectProblemIntegrity(problemsRootDir: string): Promise<ProblemDirectoryIntegrityReport> {
+    const records = await this.listProblems(problemsRootDir);
+    const directoryMismatches: DirectoryIdMismatch[] = [];
+    const legacyNoncanonicalDirectories: string[] = [];
+
+    for (const record of records) {
+      const dirName = path.basename(record.problemDir);
+      const directoryId = parseProblemDirectoryPrefixId(dirName);
+      if (directoryId === null) {
+        legacyNoncanonicalDirectories.push(dirName);
+      } else if (directoryId !== record.metadata.id) {
+        directoryMismatches.push({
+          problemDir: record.problemDir,
+          dirName,
+          directoryId,
+          metadataId: record.metadata.id,
+        });
+      }
+    }
+
+    return {
+      records,
+      directoryMismatches,
+      legacyNoncanonicalDirectories,
+    };
   }
 
   async readProblem(problemDir: string): Promise<ProblemMetadata> {
@@ -151,6 +231,7 @@ export class JsonStorageBackend implements StorageBackend {
 
   async writeProblem(problemDir: string, metadata: ProblemMetadata): Promise<void> {
     const validated = ProblemMetadataSchema.parse(metadata);
+    assertProblemDirectoryIdConsistent(problemDir, validated);
     await atomicWriteJson(path.join(problemDir, PROBLEM_FILE_NAME), validated);
   }
 

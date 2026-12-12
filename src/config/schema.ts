@@ -88,6 +88,7 @@ export const ProblemSignatureSchema = z.object({
 
 export const ProblemSourceSchema = z.object({
   provider: z.string().min(1),
+  externalId: z.string().min(1).optional(),
   url: z.string().url().optional(),
   isPaidOnly: z.boolean().default(false),
   fetchedAt: IsoTimestampSchema.optional(),

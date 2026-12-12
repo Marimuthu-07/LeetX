@@ -1,0 +1,829 @@
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  CURRENT_SCHEMA_VERSION,
+  EXAMPLES_TEST_FILE_NAME,
+  NOTES_FILE_NAME,
+  PROBLEM_FILE_NAME,
+  README_FILE_NAME,
+  REMOTE_DESCRIPTION_FILE_NAME,
+  REMOTE_EXAMPLES_BASELINE_FILE_NAME,
+} from '../../src/config/defaults.js';
+import { ProblemMetadataSchema, type ProblemMetadata } from '../../src/config/schema.js';
+import { ApproachManager } from '../../src/core/approach-manager.js';
+import {
+  ConfigValidationError,
+  ConflictError,
+  InvalidIdentifierError,
+  TransactionRollbackError,
+} from '../../src/core/errors.js';
+import { ProblemManager } from '../../src/core/problem-manager.js';
+import { SubmissionManager } from '../../src/core/submission-manager.js';
+import { TestCaseManager } from '../../src/core/test-case-manager.js';
+import { WorkspaceManager } from '../../src/core/workspace-manager.js';
+import type { ProblemDetail } from '../../src/providers/provider.interface.js';
+import { atomicWriteJson, pathExists, withWorkspaceLock } from '../../src/storage/atomic-fs.js';
+import { JsonStorageBackend } from '../../src/storage/json-storage.js';
+
+const tempDirs: string[] = [];
+
+async function makeWorkspace(options?: {
+  readonly removeDir?: ((dirPath: string) => Promise<void>) | undefined;
+  readonly renamePath?: ((oldPath: string, newPath: string) => Promise<void>) | undefined;
+}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'leetx-hydrate-'));
+  tempDirs.push(root);
+  const storage = new JsonStorageBackend(root);
+  const workspace = new WorkspaceManager(root, storage);
+  const problems = new ProblemManager(root, storage, {
+    removeDir: options?.removeDir,
+    renamePath: options?.renamePath,
+  });
+  const approaches = new ApproachManager(storage, problems);
+  const submissions = new SubmissionManager(storage, problems, approaches);
+  const testCases = new TestCaseManager(storage, problems);
+  await workspace.initWorkspace({ defaultLanguage: 'python3' });
+  return { root, storage, workspace, problems, approaches, submissions, testCases };
+}
+
+function makeProblemDetail(overrides: Partial<ProblemDetail> = {}): ProblemDetail {
+  return {
+    id: 1,
+    frontendId: '1',
+    slug: 'two-sum',
+    title: 'Two Sum',
+    difficulty: 'easy',
+    tags: ['Array', 'Hash Table'],
+    isPaidOnly: false,
+    descriptionMarkdown: 'Given an array of integers `nums` and an integer `target`.',
+    constraints: ['2 <= nums.length <= 10^4'],
+    examples: [
+      {
+        id: 'ex-1',
+        name: 'example-1',
+        args: [[2, 7, 11, 15], 9],
+        expected: [0, 1],
+        comparisonMode: 'exact',
+      },
+    ],
+    signature: {
+      kind: 'function',
+      className: 'Solution',
+      methodName: 'twoSum',
+      params: [
+        { name: 'nums', type: 'int[]' },
+        { name: 'target', type: 'int' },
+      ],
+      returnType: 'int[]',
+    },
+    starterSnippets: {
+      python3: 'class Solution:\n    def twoSum(self, nums: List[int], target: int) -> List[int]:\n        pass',
+      java: 'class Solution {\n    public int[] twoSum(int[] nums, int target) {\n    }\n}',
+    },
+    url: 'https://leetcode.com/problems/two-sum/',
+    ...overrides,
+  };
+}
+
+async function seedRawProblem(
+  root: string,
+  dirName: string,
+  metadata: ProblemMetadata,
+): Promise<string> {
+  const dir = path.join(root, 'problems', dirName);
+  await mkdir(path.join(dir, 'approaches'), { recursive: true });
+  await mkdir(path.join(dir, 'submissions'), { recursive: true });
+  await mkdir(path.join(dir, 'tests'), { recursive: true });
+  await atomicWriteJson(path.join(dir, PROBLEM_FILE_NAME), metadata);
+  await atomicWriteJson(path.join(dir, 'tests', EXAMPLES_TEST_FILE_NAME), {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    cases: [],
+  });
+  return dir;
+}
+
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+describe('Phase 4.3.6B-2 Atomic Remote Workspace Hydration', () => {
+  it('creates new remote problems, allocates IDs safely on collision or non-numeric externalId, and isolates providers', async () => {
+    const { root, storage, problems } = await makeWorkspace();
+
+    // Local problem #1 already exists
+    const localPick = await problems.pickProblem({
+      id: 1,
+      title: 'My Custom Problem',
+      slug: 'my-custom-problem',
+    });
+    const localNotesPath = path.join(localPick.problemDir, NOTES_FILE_NAME);
+    await writeFile(localNotesPath, '# Local custom notes\n', 'utf8');
+
+    // Hydrate remote LeetCode externalId='1': local #1 is occupied, so allocates maxExisting + 1 = 2
+    const leetcode1 = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail(),
+      fetchedAt: '2026-12-12T08:00:00Z',
+    });
+    expect(leetcode1.created).toBe(true);
+    expect(leetcode1.workspaceId).toBe(2);
+    expect(path.basename(leetcode1.problemDir)).toBe('0002-two-sum');
+    expect(leetcode1.metadata.source).toEqual({
+      provider: 'leetcode',
+      externalId: '1',
+      url: 'https://leetcode.com/problems/two-sum/',
+      isPaidOnly: false,
+      fetchedAt: '2026-12-12T08:00:00Z',
+    });
+    expect((await storage.readState()).activeProblemId).toBe(2);
+    // Local #1 untouched
+    expect(await readFile(localNotesPath, 'utf8')).toBe('# Local custom notes\n');
+    expect((await storage.readProblem(localPick.problemDir)).title).toBe('My Custom Problem');
+
+    // Different provider sharing same externalId='1' gets its own workspace ID (3) and coexists
+    const otherProvider1 = await problems.hydrateRemoteProblem({
+      provider: 'lintcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        title: 'A + B Problem',
+        slug: 'a-plus-b',
+        url: 'https://lintcode.com/problem/1/',
+      }),
+    });
+    expect(otherProvider1.created).toBe(true);
+    expect(otherProvider1.workspaceId).toBe(3);
+
+    // Available numeric externalId (704) uses 704 directly
+    const leetcode704 = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '704',
+      detail: makeProblemDetail({
+        id: 704,
+        frontendId: '704',
+        slug: 'binary-search',
+        title: 'Binary Search',
+      }),
+    });
+    expect(leetcode704.created).toBe(true);
+    expect(leetcode704.workspaceId).toBe(704);
+    expect(path.basename(leetcode704.problemDir)).toBe('0704-binary-search');
+
+    // Non-numeric externalId allocates maxExisting (704) + 1 = 705
+    const codeforces = await problems.hydrateRemoteProblem({
+      provider: 'codeforces',
+      externalId: 'cf-1900A',
+      detail: makeProblemDetail({
+        id: 1900,
+        frontendId: '1900A',
+        slug: 'cover-in-water',
+        title: 'Cover in Water',
+      }),
+    });
+    expect(codeforces.created).toBe(true);
+    expect(codeforces.workspaceId).toBe(705);
+    expect((await problems.resolveProblem('codeforces:cf-1900A')).metadata.id).toBe(705);
+
+    // Overflow guard at Number.MAX_SAFE_INTEGER
+    const now = new Date().toISOString();
+    await seedRawProblem(
+      root,
+      `${Number.MAX_SAFE_INTEGER}-max-id`,
+      ProblemMetadataSchema.parse({
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        id: Number.MAX_SAFE_INTEGER,
+        frontendId: 'MAX',
+        slug: 'max-id',
+        title: 'Max ID',
+        difficulty: 'hard',
+        tags: [],
+        source: { provider: 'local', isPaidOnly: false },
+        constraints: [],
+        starterSnippets: {},
+        status: 'unstarted',
+        activeApproach: null,
+        revision: { count: 0, confidence: null, lastReviewedAt: null, dueAt: null },
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+    await expect(
+      problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: 'non-numeric-overflow',
+        detail: makeProblemDetail({ slug: 'overflow-check' }),
+      }),
+    ).rejects.toThrow(ConflictError);
+  });
+
+  it('deduplicates re-fetches, supports legacy records without externalId, and rejects duplicate provider identities', async () => {
+    const { root, problems } = await makeWorkspace();
+    const now = new Date().toISOString();
+
+    // Seed legacy remote record without source.externalId
+    await seedRawProblem(
+      root,
+      '0042-legacy-remote',
+      ProblemMetadataSchema.parse({
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        id: 42,
+        frontendId: '42',
+        slug: 'legacy-remote',
+        title: 'Old Title',
+        difficulty: 'medium',
+        tags: [],
+        source: { provider: 'leetcode', isPaidOnly: false },
+        constraints: [],
+        starterSnippets: {},
+        status: 'in_progress',
+        activeApproach: 'two-pointers',
+        revision: { count: 3, confidence: 4, lastReviewedAt: now, dueAt: null },
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }),
+    );
+
+    // Legacy slug fallback reuses workspaceId=42 and backfills externalId='420'
+    const backfilled = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '420',
+      detail: makeProblemDetail({
+        id: 420,
+        frontendId: '42',
+        slug: 'legacy-remote',
+        title: 'Refreshed Title',
+      }),
+    });
+    expect(backfilled.created).toBe(false);
+    expect(backfilled.workspaceId).toBe(42);
+    expect(path.basename(backfilled.problemDir)).toBe('0042-legacy-remote');
+    expect(backfilled.metadata.source.externalId).toBe('420');
+    expect(backfilled.metadata.status).toBe('in_progress');
+    expect(backfilled.metadata.activeApproach).toBe('two-pointers');
+
+    // Re-fetch by (provider, externalId) updates same directory again
+    const refetched = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '420',
+      detail: makeProblemDetail({
+        id: 420,
+        frontendId: '42',
+        slug: 'legacy-remote',
+        title: 'Refreshed Title v2',
+      }),
+    });
+    expect(refetched.created).toBe(false);
+    expect(refetched.workspaceId).toBe(42);
+    expect(refetched.metadata.title).toBe('Refreshed Title v2');
+
+    // Duplicate provider externalId present across two folders -> rejected (never silently picks first)
+    await seedRawProblem(
+      root,
+      '0099-dup-ext',
+      ProblemMetadataSchema.parse({
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        id: 99,
+        frontendId: '42',
+        slug: 'dup-ext',
+        title: 'Dup Ext',
+        difficulty: 'easy',
+        tags: [],
+        source: { provider: 'leetcode', externalId: '420', isPaidOnly: false },
+        constraints: [],
+        starterSnippets: {},
+        status: 'unstarted',
+        activeApproach: null,
+        revision: { count: 0, confidence: null, lastReviewedAt: null, dueAt: null },
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+    await expect(
+      problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '420',
+        detail: makeProblemDetail({ id: 420, frontendId: '42', slug: 'legacy-remote' }),
+      }),
+    ).rejects.toThrow(ConflictError);
+
+    // Duplicate provider slug fallback (two legacy folders without externalId sharing slug)
+    await rm(path.join(root, 'problems', '0099-dup-ext'), { recursive: true, force: true });
+    for (const [id, dir] of [
+      [101, '0101-same-slug'],
+      [102, '0102-same-slug'],
+    ] as const) {
+      await seedRawProblem(
+        root,
+        dir,
+        ProblemMetadataSchema.parse({
+          schemaVersion: CURRENT_SCHEMA_VERSION,
+          id,
+          frontendId: String(id),
+          slug: 'shared-slug',
+          title: 'Shared',
+          difficulty: 'easy',
+          tags: [],
+          source: { provider: 'leetcode', isPaidOnly: false },
+          constraints: [],
+          starterSnippets: {},
+          status: 'unstarted',
+          activeApproach: null,
+          revision: { count: 0, confidence: null, lastReviewedAt: null, dueAt: null },
+          createdAt: now,
+          updatedAt: now,
+        }),
+      );
+    }
+    await expect(
+      problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '777',
+        detail: makeProblemDetail({ id: 777, frontendId: '777', slug: 'shared-slug' }),
+      }),
+    ).rejects.toThrow(ConflictError);
+  });
+
+  it('preserves approaches, submissions, notes, custom tests, user files, and local metadata fields on re-fetch', async () => {
+    const { storage, problems, approaches, submissions, testCases } = await makeWorkspace();
+
+    const first = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({ title: 'Two Sum Original' }),
+      fetchedAt: '2026-12-01T00:00:00.000Z',
+    });
+
+    // User creates approach, promotes submission, edits notes, adds custom test + custom file, and sets activeLanguage
+    const approachRes = await approaches.addApproach({
+      problemIdentifier: 1,
+      name: 'hashmap',
+      language: 'python3',
+      activate: true,
+    });
+    await writeFile(approachRes.solutionFilePath, '# User working python solution\n', 'utf8');
+    await submissions.promoteApproach({
+      problemIdentifier: 1,
+      approachName: 'hashmap',
+      language: 'python3',
+    });
+    const readmePath = path.join(first.problemDir, README_FILE_NAME);
+    await writeFile(readmePath, '# Custom User README\nKeep my personal problem writeup.\n', 'utf8');
+    const notesPath = path.join(first.problemDir, NOTES_FILE_NAME);
+    await writeFile(notesPath, '# My private study notes\n', 'utf8');
+    const customUserFile = path.join(first.problemDir, 'scratch.txt');
+    await writeFile(customUserFile, 'keep me intact', 'utf8');
+    await testCases.addTestCase({
+      problemIdentifier: 1,
+      argsJson: '[[1,9], 10]',
+      expectedJson: '[0,1]',
+      suite: 'custom',
+      name: 'my-custom',
+    });
+    await approaches.activateContext(1, 'hashmap', 'cpp');
+
+    // Update local problem status/revision manually
+    const beforeMeta = await storage.readProblem(first.problemDir);
+    await storage.writeProblem(first.problemDir, {
+      ...beforeMeta,
+      status: 'solved',
+      revision: { count: 2, confidence: 5, lastReviewedAt: '2026-12-10T00:00:00.000Z', dueAt: null },
+    });
+
+    // Re-fetch with updated title, tags, constraints, and examples
+    const refreshed = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        title: 'Two Sum Updated Title',
+        difficulty: 'medium',
+        tags: ['Array', 'Hash Table', 'Two Pointers'],
+        descriptionMarkdown: 'Updated problem prose.',
+        constraints: ['2 <= nums.length <= 10^5'],
+        examples: [
+          {
+            id: 'ex-1',
+            name: 'example-1',
+            args: [[2, 7, 11, 15], 9],
+            expected: [0, 1],
+            comparisonMode: 'exact',
+          },
+          {
+            id: 'ex-2',
+            name: 'example-2',
+            args: [[3, 2, 4], 6],
+            expected: [1, 2],
+            comparisonMode: 'exact',
+          },
+        ],
+      }),
+      fetchedAt: '2026-12-12T12:00:00.000Z',
+    });
+
+    expect(refreshed.created).toBe(false);
+    expect(refreshed.problemDir).toBe(first.problemDir);
+    expect(refreshed.metadata.title).toBe('Two Sum Updated Title');
+    expect(refreshed.metadata.difficulty).toBe('medium');
+    expect(refreshed.metadata.tags).toEqual(['Array', 'Hash Table', 'Two Pointers']);
+    expect(refreshed.metadata.constraints).toEqual(['2 <= nums.length <= 10^5']);
+    expect(refreshed.metadata.source.fetchedAt).toBe('2026-12-12T12:00:00.000Z');
+    // Locally-owned metadata preserved
+    expect(refreshed.metadata.id).toBe(1);
+    expect(refreshed.metadata.status).toBe('solved');
+    expect(refreshed.metadata.activeApproach).toBe('hashmap');
+    expect(refreshed.metadata.revision.count).toBe(2);
+    expect(refreshed.metadata.createdAt).toBe(beforeMeta.createdAt);
+
+    // User files, approaches, submissions, custom tests, and workspace activeLanguage preserved
+    expect(await readFile(approachRes.solutionFilePath, 'utf8')).toBe(
+      '# User working python solution\n',
+    );
+    expect(await readFile(notesPath, 'utf8')).toBe('# My private study notes\n');
+    expect(await readFile(customUserFile, 'utf8')).toBe('keep me intact');
+    const customSuite = await storage.readTestCases(path.join(first.problemDir, 'tests'), 'custom');
+    expect(customSuite.cases).toHaveLength(1);
+    const examplesSuite = await storage.readTestCases(
+      path.join(first.problemDir, 'tests'),
+      'examples',
+    );
+    expect(examplesSuite.cases).toHaveLength(2);
+    expect(await readFile(readmePath, 'utf8')).toBe(
+      '# Custom User README\nKeep my personal problem writeup.\n',
+    );
+    const descriptionText = await readFile(
+      path.join(first.problemDir, REMOTE_DESCRIPTION_FILE_NAME),
+      'utf8',
+    );
+    expect(descriptionText).toContain('Managed by LeetX remote sync');
+    expect(descriptionText).toContain('Updated problem prose.');
+    const state = await storage.readState();
+    expect(state.activeProblemId).toBe(1);
+    expect(state.activeApproach).toBe('hashmap');
+    expect(state.activeLanguage).toBe('cpp');
+  });
+
+  it('maintains transaction safety across validation, staging, promotion, and cleanup failures', async () => {
+    // 1. Failure before staging (invalid detail / disallowed provider / empty externalId) leaves workspace untouched
+    const ws1 = await makeWorkspace();
+    await expect(
+      ws1.problems.hydrateRemoteProblem({
+        provider: 'local',
+        externalId: '1',
+        detail: makeProblemDetail(),
+      }),
+    ).rejects.toThrow(InvalidIdentifierError);
+    await expect(
+      ws1.problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '   ',
+        detail: makeProblemDetail(),
+      }),
+    ).rejects.toThrow(InvalidIdentifierError);
+    await expect(
+      ws1.problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail({ descriptionMarkdown: '   ' }),
+      }),
+    ).rejects.toThrow(ConfigValidationError);
+    expect(await readdir(path.join(ws1.root, 'problems'))).toEqual([]);
+    expect((await ws1.storage.readState()).activeProblemId).toBeNull();
+
+    // 2. Failure during staging (new create): staging directory is removed, target never appears
+    vi.spyOn(ws1.storage, 'writeProblem').mockRejectedValueOnce(new Error('Staging disk error'));
+    await expect(
+      ws1.problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail(),
+      }),
+    ).rejects.toThrow('Staging disk error');
+    expect(await readdir(path.join(ws1.root, 'problems'))).toEqual([]);
+    expect((await ws1.storage.readState()).activeProblemId).toBeNull();
+
+    // 3. Failure during promotion (new create renamePath fails -> staging removed, state intact)
+    let failNextRename = true;
+    const renameErr = new Error('Promotion rename failure');
+    const ws2 = await makeWorkspace({
+      renamePath: async (oldPath, newPath) => {
+        if (failNextRename) {
+          failNextRename = false;
+          throw renameErr;
+        }
+        const { rename } = await import('node:fs/promises');
+        await rename(oldPath, newPath);
+      },
+    });
+    await expect(
+      ws2.problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail(),
+      }),
+    ).rejects.toThrow('Promotion rename failure');
+    expect(await readdir(path.join(ws2.root, 'problems'))).toEqual([]);
+    expect((await ws2.storage.readState()).activeProblemId).toBeNull();
+
+    // 4. Mid-promotion failure during re-fetch update rolls back ALL promoted files and state
+    const hydrated = await ws2.problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({ title: 'Stable Title' }),
+    });
+    const origReadme = await readFile(path.join(hydrated.problemDir, README_FILE_NAME), 'utf8');
+    const origDescription = await readFile(
+      path.join(hydrated.problemDir, REMOTE_DESCRIPTION_FILE_NAME),
+      'utf8',
+    );
+
+    // Fail on the 2nd rename (DESCRIPTION.md) after problem.json already promoted
+    let renameCalls = 0;
+    const { rename } = await import('node:fs/promises');
+    const wsUpdateFail = new ProblemManager(ws2.root, ws2.storage, {
+      renamePath: async (oldPath, newPath) => {
+        renameCalls += 1;
+        if (renameCalls === 2) {
+          throw new Error('Mid-update DESCRIPTION promotion error');
+        }
+        await rename(oldPath, newPath);
+      },
+    });
+    await expect(
+      wsUpdateFail.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail({
+          title: 'Rolled Back Title',
+          descriptionMarkdown: 'Should never remain visible.',
+        }),
+      }),
+    ).rejects.toThrow('Mid-update DESCRIPTION promotion error');
+
+    expect((await ws2.storage.readProblem(hydrated.problemDir)).title).toBe('Stable Title');
+    expect(await readFile(path.join(hydrated.problemDir, README_FILE_NAME), 'utf8')).toBe(
+      origReadme,
+    );
+    expect(
+      await readFile(path.join(hydrated.problemDir, REMOTE_DESCRIPTION_FILE_NAME), 'utf8'),
+    ).toBe(origDescription);
+    expect(
+      (await readdir(path.join(ws2.root, 'problems'))).filter((n) => n.startsWith('.staging')),
+    ).toEqual([]);
+
+    // 5. Failure during cleanup throws TransactionRollbackError while still restoring original workspace
+    const cleanupErr = new Error('Simulated EACCES removing staging dir');
+    const wsCleanupFail = new ProblemManager(ws2.root, ws2.storage, {
+      removeDir: async () => {
+        throw cleanupErr;
+      },
+    });
+    await expect(
+      wsCleanupFail.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail({
+          title: 'Rolled Back After Cleanup Fail',
+          descriptionMarkdown: 'Must roll back.',
+        }),
+      }),
+    ).rejects.toBeInstanceOf(TransactionRollbackError);
+
+    expect((await ws2.storage.readProblem(hydrated.problemDir)).title).toBe('Stable Title');
+    expect(await readFile(path.join(hydrated.problemDir, README_FILE_NAME), 'utf8')).toBe(
+      origReadme,
+    );
+    expect(
+      await readFile(path.join(hydrated.problemDir, REMOTE_DESCRIPTION_FILE_NAME), 'utf8'),
+    ).toBe(origDescription);
+    expect(await pathExists(hydrated.problemDir)).toBe(true);
+  });
+
+  it('serializes concurrent hydration of identical and distinct problems without nested-lock deadlocks', async () => {
+    const { root, storage, problems } = await makeWorkspace();
+
+    // Concurrent hydration of the exact same remote problem -> first creates, second updates cleanly
+    const [h1, h2] = await Promise.all([
+      problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail({ title: 'Two Sum First' }),
+      }),
+      problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail({ title: 'Two Sum Second' }),
+      }),
+    ]);
+
+    expect([h1.created, h2.created].filter(Boolean)).toHaveLength(1);
+    expect(h1.workspaceId).toBe(1);
+    expect(h2.workspaceId).toBe(1);
+    expect(await storage.listProblems(path.join(root, 'problems'))).toHaveLength(1);
+
+    // Concurrent hydration of distinct problems with non-numeric IDs -> distinct workspace IDs
+    const [d1, d2] = await Promise.all([
+      problems.hydrateRemoteProblem({
+        provider: 'codeforces',
+        externalId: 'A',
+        detail: makeProblemDetail({ id: 10, frontendId: 'A', slug: 'prob-a', title: 'Prob A' }),
+      }),
+      problems.hydrateRemoteProblem({
+        provider: 'codeforces',
+        externalId: 'B',
+        detail: makeProblemDetail({ id: 11, frontendId: 'B', slug: 'prob-b', title: 'Prob B' }),
+      }),
+    ]);
+    expect(new Set([d1.workspaceId, d2.workspaceId]).size).toBe(2);
+    expect(await storage.listProblems(path.join(root, 'problems'))).toHaveLength(3);
+
+    // No deadlock when called inside an outer withWorkspaceLock context
+    const nested = await withWorkspaceLock(root, () =>
+      problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '704',
+        detail: makeProblemDetail({
+          id: 704,
+          frontendId: '704',
+          slug: 'binary-search',
+          title: 'Binary Search',
+        }),
+      }),
+    );
+    expect(nested.created).toBe(true);
+    expect(nested.workspaceId).toBe(704);
+    expect((await storage.readState()).activeProblemId).toBe(704);
+  });
+
+  it('preserves user-modified README and user modifications/additions/deletions in examples.json and custom.json across re-fetches', async () => {
+    const { storage, problems, testCases } = await makeWorkspace();
+
+    const first = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        descriptionMarkdown: 'Initial remote description v1.',
+        examples: [
+          {
+            id: 'ex-1',
+            name: 'example-1',
+            args: [[2, 7, 11, 15], 9],
+            expected: [0, 1],
+            comparisonMode: 'exact',
+          },
+          {
+            id: 'ex-2',
+            name: 'example-2',
+            args: [[3, 2, 4], 6],
+            expected: [1, 2],
+            comparisonMode: 'exact',
+          },
+        ],
+      }),
+    });
+
+    const testsDir = path.join(first.problemDir, 'tests');
+    const readmePath = path.join(first.problemDir, README_FILE_NAME);
+    const descriptionPath = path.join(first.problemDir, REMOTE_DESCRIPTION_FILE_NAME);
+
+    expect(await pathExists(path.join(testsDir, REMOTE_EXAMPLES_BASELINE_FILE_NAME))).toBe(true);
+    expect(await readFile(descriptionPath, 'utf8')).toContain('Initial remote description v1.');
+
+    // User customizes README.md
+    const customReadme = '# My Solution Notes\nDo NOT clobber my README.\n';
+    await writeFile(readmePath, customReadme, 'utf8');
+
+    // User edits ex-1 directly (e.g. switches comparisonMode to unordered_array & customizes name)
+    const initialExamples = await storage.readTestCases(testsDir, 'examples');
+    await storage.writeTestCases(testsDir, 'examples', {
+      ...initialExamples,
+      cases: initialExamples.cases.map((tc) =>
+        tc.id === 'ex-1' ? { ...tc, name: 'user-edited-ex-1', comparisonMode: 'unordered_array' } : tc,
+      ),
+    });
+
+    // User removes ex-2 and adds user-owned cases to BOTH examples (default suite) and custom
+    await testCases.removeTestCase({ problemIdentifier: 1, caseId: 'ex-2', suite: 'examples' });
+    await testCases.addTestCase({
+      problemIdentifier: 1,
+      suite: 'examples',
+      name: 'user-added-in-examples',
+      argsJson: '[[0, 0], 0]',
+      expectedJson: '[0, 1]',
+    });
+    await testCases.addTestCase({
+      problemIdentifier: 1,
+      suite: 'custom',
+      name: 'user-custom-case',
+      argsJson: '[[5, 5], 10]',
+      expectedJson: '[0, 1]',
+    });
+
+    // Upstream re-fetch updates description, changes ex-1 & ex-2, and adds a brand-new ex-3 (which collides with user's ex-3!)
+    const refreshed = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        descriptionMarkdown: 'Updated remote description v2.',
+        examples: [
+          {
+            id: 'ex-1',
+            name: 'upstream-v2-ex-1',
+            args: [[1, 2], 3],
+            expected: [0, 1],
+            comparisonMode: 'exact',
+          },
+          {
+            id: 'ex-2',
+            name: 'upstream-v2-ex-2',
+            args: [[4, 5], 9],
+            expected: [0, 1],
+            comparisonMode: 'exact',
+          },
+          {
+            id: 'ex-3',
+            name: 'upstream-new-ex-3',
+            args: [[6, 7], 13],
+            expected: [0, 1],
+            comparisonMode: 'exact',
+          },
+        ],
+      }),
+    });
+
+    // README preserved untouched while DESCRIPTION.md synced cleanly
+    expect(refreshed.updatedFields).not.toContain('readme');
+    expect(refreshed.updatedFields).toContain('description');
+    expect(await readFile(readmePath, 'utf8')).toBe(customReadme);
+    expect(await readFile(descriptionPath, 'utf8')).toContain('Updated remote description v2.');
+
+    // Check examples.json ownership:
+    // - ex-1 kept user's edit (not overwritten!)
+    // - ex-2 not resurrected after user removed it
+    // - ex-3 kept user's added case (not overwritten!)
+    // - upstream ex-3 added under allocated ex-4!
+    const examplesAfterSecond = await storage.readTestCases(testsDir, 'examples');
+    expect(examplesAfterSecond.cases.find((c) => c.id === 'ex-1')).toMatchObject({
+      name: 'user-edited-ex-1',
+      comparisonMode: 'unordered_array',
+      args: [[2, 7, 11, 15], 9],
+    });
+    expect(examplesAfterSecond.cases.find((c) => c.id === 'ex-2')).toBeUndefined();
+    expect(examplesAfterSecond.cases.find((c) => c.id === 'ex-3')).toMatchObject({
+      name: 'user-added-in-examples',
+      args: [[0, 0], 0],
+    });
+    expect(examplesAfterSecond.cases.find((c) => c.id === 'ex-4')).toMatchObject({
+      name: 'upstream-new-ex-3',
+      args: [[6, 7], 13],
+    });
+
+    // custom.json completely untouched
+    const customAfterSecond = await storage.readTestCases(testsDir, 'custom');
+    expect(customAfterSecond.cases).toHaveLength(1);
+    expect(customAfterSecond.cases[0]?.name).toBe('user-custom-case');
+
+    // Third re-fetch updates the remapped remote-owned ex-4 in place without duplicating it or touching user edits
+    await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        descriptionMarkdown: 'Updated remote description v3.',
+        examples: [
+          {
+            id: 'ex-1',
+            name: 'upstream-v3-ex-1',
+            args: [[9, 9], 18],
+            expected: [0, 1],
+            comparisonMode: 'exact',
+          },
+          {
+            id: 'ex-2',
+            name: 'upstream-v3-ex-2',
+            args: [[8, 8], 16],
+            expected: [0, 1],
+            comparisonMode: 'exact',
+          },
+          {
+            id: 'ex-3',
+            name: 'upstream-v3-ex-3-updated',
+            args: [[7, 7], 14],
+            expected: [0, 1],
+            comparisonMode: 'exact',
+          },
+        ],
+      }),
+    });
+
+    const examplesAfterThird = await storage.readTestCases(testsDir, 'examples');
+    expect(examplesAfterThird.cases).toHaveLength(3);
+    expect(examplesAfterThird.cases.find((c) => c.id === 'ex-1')?.name).toBe('user-edited-ex-1');
+    expect(examplesAfterThird.cases.find((c) => c.id === 'ex-3')?.name).toBe(
+      'user-added-in-examples',
+    );
+    expect(examplesAfterThird.cases.find((c) => c.id === 'ex-4')).toMatchObject({
+      name: 'upstream-v3-ex-3-updated',
+      args: [[7, 7], 14],
+    });
+  });
+});

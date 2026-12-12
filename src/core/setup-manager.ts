@@ -20,8 +20,9 @@ import {
   type ParsedSetupProblem,
   type ParseSetupPasteInput,
 } from '../providers/paste-parser.js';
-import { pathExists, resolveRealLockKey } from '../storage/atomic-fs.js';
-import type { StorageBackend } from '../storage/storage.interface.js';
+import { pathExists, withWorkspaceLock } from '../storage/atomic-fs.js';
+import { assertProblemDirectoryIdConsistent } from '../storage/json-storage.js';
+import type { StorageBackend, StoredProblemRecord } from '../storage/storage.interface.js';
 import {
   formatValidatedProblemDirName,
   getProblemsRootDir,
@@ -31,6 +32,7 @@ import {
 } from '../utils/paths.js';
 import {
   ConflictError,
+  ProblemNotFoundError,
   SetupRollbackError,
   StaleSetupPlanError,
   type RollbackFailure,
@@ -114,28 +116,17 @@ export function computeExamplesFingerprint(suite: TestSuiteFile): string {
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
-// Per-workspace in-process mutex map (protects concurrent async operations within one Node.js process;
-// does not serialize across separate OS processes, where stale-plan checks detect external writes).
-const workspaceLocks = new Map<string, Promise<void>>();
-
-async function withWorkspaceLock<T>(workspaceRoot: string, fn: () => Promise<T>): Promise<T> {
-  const key = await resolveRealLockKey(workspaceRoot);
-  const previous = workspaceLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = previous.then(() => current);
-  workspaceLocks.set(key, tail);
-
-  await previous;
+async function resolveWorkspaceProblemIfExists(
+  problemManager: ProblemManager,
+  workspaceId: number,
+): Promise<StoredProblemRecord | undefined> {
   try {
-    return await fn();
-  } finally {
-    release();
-    if (workspaceLocks.get(key) === tail) {
-      workspaceLocks.delete(key);
+    return await problemManager.resolveProblem(`workspace:${workspaceId}`);
+  } catch (error) {
+    if (error instanceof ProblemNotFoundError) {
+      return undefined;
     }
+    throw error;
   }
 }
 
@@ -180,10 +171,10 @@ export class SetupManager {
       const parsed = parseSetupPaste(input);
 
       const problemsRoot = getProblemsRootDir(this.workspaceRoot, config);
-      const existingList = await this.storage.listProblems(problemsRoot);
-      const match = existingList.find((p) => p.metadata.id === parsed.problemId);
+      const match = await resolveWorkspaceProblemIfExists(this.problemManager, parsed.problemId);
 
       if (match) {
+        assertProblemDirectoryIdConsistent(match.problemDir, match.metadata);
         const subdirs = resolveProblemSubdirs(match.problemDir, config.directories);
         const examples = await this.storage.readTestCases(subdirs.testsDir, 'examples');
         return {
@@ -243,6 +234,7 @@ export class SetupManager {
         }
 
         const currentProblem = await this.storage.readProblem(existing.problemDir);
+        assertProblemDirectoryIdConsistent(existing.problemDir, currentProblem);
         const expectedFingerprint =
           existing.metadataFingerprint ?? computeProblemMetadataFingerprint(existing.metadata);
         const currentFingerprint = computeProblemMetadataFingerprint(currentProblem);
@@ -413,9 +405,10 @@ export class SetupManager {
         };
       }
 
-      const problemsRoot = getProblemsRootDir(this.workspaceRoot, config);
-      const currentProblems = await this.storage.listProblems(problemsRoot);
-      const existingNow = currentProblems.find((p) => p.metadata.id === plan.parsed.problemId);
+      const existingNow = await resolveWorkspaceProblemIfExists(
+        this.problemManager,
+        plan.parsed.problemId,
+      );
       if (existingNow) {
         throw new StaleSetupPlanError(
           `Setup plan for problem #${plan.parsed.problemId} is stale because problem #${plan.parsed.problemId} now exists at "${existingNow.problemDir}". Preview the setup again before applying.`,

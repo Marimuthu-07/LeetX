@@ -27,6 +27,42 @@ export class ConflictError extends LeetxError {
   }
 }
 
+export interface ProblemIdentityCandidate {
+  readonly workspaceId: number;
+  readonly provider: string;
+  readonly frontendId: string;
+  readonly slug: string;
+}
+
+export class AmbiguousProblemError extends ConflictError {
+  readonly identifier: string | number;
+  readonly candidates: readonly ProblemIdentityCandidate[];
+
+  constructor(identifier: string | number, candidates: readonly ProblemIdentityCandidate[]) {
+    const summary = candidates
+      .map(
+        (c) =>
+          `#${c.workspaceId} [provider=${c.provider}, frontendId=${c.frontendId}, slug=${c.slug}]`,
+      )
+      .join('; ');
+    const exampleCandidate = candidates[0];
+    const hint = exampleCandidate
+      ? ` Specify "workspace:${exampleCandidate.workspaceId}" or "${exampleCandidate.provider}:${exampleCandidate.slug}".`
+      : '';
+    super(
+      `Ambiguous problem identifier "${identifier}" matches ${candidates.length} problems: ${summary}.${hint}`,
+      'AMBIGUOUS_PROBLEM',
+    );
+    this.identifier = identifier;
+    this.candidates = candidates.map((c) => ({
+      workspaceId: c.workspaceId,
+      provider: c.provider,
+      frontendId: c.frontendId,
+      slug: c.slug,
+    }));
+  }
+}
+
 export class StaleSetupPlanError extends ConflictError {
   constructor(message: string, cause?: unknown) {
     super(message, 'STALE_SETUP_PLAN', cause);
@@ -276,5 +312,122 @@ export class ProviderConfigurationError extends LeetxError {
   constructor(message: string, providerId?: string, cause?: unknown) {
     super('PROVIDER_CONFIGURATION_ERROR', message, 1, cause);
     this.providerId = providerId;
+  }
+}
+
+export type KeychainOperation = 'initialize' | 'read' | 'write' | 'delete';
+
+export class KeychainUnavailableError extends LeetxError {
+  constructor(operation?: KeychainOperation, message?: string) {
+    const action = operation ? ` during credential ${operation}` : '';
+    super(
+      'KEYCHAIN_UNAVAILABLE',
+      message ??
+        `OS credential store is unavailable or locked${action}. Ensure your system keyring is unlocked and accessible (on Linux, a D-Bus Secret Service such as GNOME Keyring or KeePassXC is required).`,
+    );
+  }
+}
+
+export class AuthenticationRequiredError extends LeetxError {
+  constructor(message?: string) {
+    super(
+      'AUTH_REQUIRED',
+      message ?? 'LeetCode authentication is required. Run "leetx auth login" first.',
+    );
+  }
+}
+
+export class InvalidCredentialsError extends LeetxError {
+  constructor(message?: string) {
+    super(
+      'AUTH_INVALID_CREDENTIALS',
+      message ?? 'Stored LeetCode credentials are invalid or malformed. Run "leetx auth login" to re-authenticate.',
+    );
+  }
+}
+
+export class SessionExpiredError extends LeetxError {
+  constructor(message?: string) {
+    super(
+      'AUTH_SESSION_EXPIRED',
+      message ?? 'LeetCode session has expired or signed out. Run "leetx auth login" to re-authenticate.',
+    );
+  }
+}
+
+export class AuthValidationError extends LeetxError {
+  constructor(message?: string) {
+    super(
+      'AUTH_VALIDATION_FAILED',
+      message ?? 'Unable to validate LeetCode session at this time.',
+    );
+  }
+}
+
+export class NonInteractiveTerminalError extends LeetxError {
+  constructor(message?: string) {
+    super(
+      'NON_INTERACTIVE_TERMINAL',
+      message ?? 'This command requires an interactive terminal.',
+    );
+  }
+}
+
+export class RemoteProviderUnavailableError extends LeetxError {
+  readonly providerId: string;
+  readonly httpStatus?: number | undefined;
+
+  constructor(providerId: string, message?: string, httpStatus?: number) {
+    super(
+      'REMOTE_PROVIDER_UNAVAILABLE',
+      message ?? `Remote provider "${providerId}" is currently unavailable.`,
+    );
+    this.providerId = providerId;
+    this.httpStatus = httpStatus;
+  }
+}
+
+export class RemoteSchemaError extends LeetxError {
+  readonly providerId: string;
+
+  constructor(providerId: string, message?: string) {
+    super(
+      'REMOTE_SCHEMA_ERROR',
+      message ?? `Remote provider "${providerId}" returned an unexpected response payload.`,
+    );
+    this.providerId = providerId;
+  }
+}
+
+export class RemoteProblemNotFoundError extends LeetxError {
+  readonly providerId: string;
+  readonly identifier: string | number;
+
+  constructor(providerId: string, identifier: string | number, message?: string) {
+    super(
+      'REMOTE_PROBLEM_NOT_FOUND',
+      message ?? `Problem "${identifier}" was not found on provider "${providerId}".`,
+    );
+    this.providerId = providerId;
+    this.identifier = identifier;
+  }
+}
+
+export type RemoteConversionStage =
+  | 'content_access'
+  | 'html'
+  | 'description'
+  | 'constraints'
+  | 'examples'
+  | 'schema';
+
+export class RemoteConversionError extends LeetxError {
+  readonly providerId: string;
+  readonly stage: RemoteConversionStage;
+
+  constructor(providerId: string, stage: RemoteConversionStage, message: string) {
+    super('REMOTE_CONVERSION_ERROR', message);
+    this.providerId = providerId;
+    this.stage = stage;
   }
 }

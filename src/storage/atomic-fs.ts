@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { constants as fsConstants } from 'node:fs';
 import {
   access,
@@ -63,7 +64,48 @@ const DEFAULT_ATOMIC_WRITE_TEXT_OPS: AtomicWriteTextOps = {
   unlink: (filePath) => unlink(filePath),
 };
 
+interface WorkspaceLockFrame {
+  active: boolean;
+  tail: Promise<void>;
+}
+
 const inProcessLocks = new Map<string, Promise<void>>();
+const heldWorkspaceFrames = new AsyncLocalStorage<ReadonlyMap<string, WorkspaceLockFrame>>();
+
+function runSerializedInFrame<T>(frame: WorkspaceLockFrame, fn: () => Promise<T>): Promise<T> {
+  const previous = frame.tail;
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const nextTail = previous.then(() => current);
+  frame.tail = nextTail;
+
+  return (async () => {
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  })();
+}
+
+async function runWithFrameCleanup<T>(
+  frame: WorkspaceLockFrame,
+  fn: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await fn();
+  } finally {
+    frame.active = false;
+    try {
+      await frame.tail;
+    } catch {
+      // Child operations propagate their own rejections; never mask the outer outcome.
+    }
+  }
+}
 
 export async function resolveRealLockKey(
   targetPath: string,
@@ -102,6 +144,34 @@ export async function withInProcessLock<T>(key: string, fn: () => Promise<T>): P
       inProcessLocks.delete(key);
     }
   }
+}
+
+/**
+ * Coordinates workspace-level problem creation and setup mutations using `withInProcessLock`.
+ * Tracks per-frame child FIFO serialization inside `AsyncLocalStorage` so sequential nested
+ * operations (e.g. `SetupManager.applySetup() -> ProblemManager.pickProblem()`) do not
+ * deadlock, while parallel siblings spawned inside one lock-owning context still serialize.
+ */
+export async function withWorkspaceLock<T>(workspaceRoot: string, fn: () => Promise<T>): Promise<T> {
+  const lockKey = `workspace:${await resolveRealLockKey(workspaceRoot)}`;
+  const parentFrames = heldWorkspaceFrames.getStore();
+  const parentFrame = parentFrames?.get(lockKey);
+
+  if (parentFrame?.active) {
+    return runSerializedInFrame(parentFrame, () => {
+      const childFrame: WorkspaceLockFrame = { active: true, tail: Promise.resolve() };
+      const childMap = new Map(parentFrames);
+      childMap.set(lockKey, childFrame);
+      return runWithFrameCleanup(childFrame, () => heldWorkspaceFrames.run(childMap, fn));
+    });
+  }
+
+  return withInProcessLock(lockKey, () => {
+    const rootFrame: WorkspaceLockFrame = { active: true, tail: Promise.resolve() };
+    const nextMap = new Map(parentFrames);
+    nextMap.set(lockKey, rootFrame);
+    return runWithFrameCleanup(rootFrame, () => heldWorkspaceFrames.run(nextMap, fn));
+  });
 }
 
 export function isEnoentError(error: unknown): boolean {

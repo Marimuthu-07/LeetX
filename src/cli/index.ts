@@ -5,6 +5,10 @@ import chalk from 'chalk';
 import { Command } from 'commander';
 import { LeetxError } from '../core/errors.js';
 import { registerApproachCommand } from './commands/approach.js';
+import {
+  registerAuthCommand,
+  type AuthCommandDependencies,
+} from './commands/auth.js';
 import { registerCompareCommand } from './commands/compare.js';
 import { registerConfigCommand } from './commands/config.js';
 import { registerDoctorCommand } from './commands/doctor.js';
@@ -13,6 +17,10 @@ import { registerInitCommand } from './commands/init.js';
 import { registerListCommand } from './commands/list.js';
 import { registerNoteCommand } from './commands/note.js';
 import { registerPickCommand } from './commands/pick.js';
+import {
+  registerProblemCommand,
+  type ProblemCommandDependencies,
+} from './commands/problem.js';
 import { registerPromoteCommand } from './commands/promote.js';
 import { registerSetupCommand } from './commands/setup.js';
 import { registerShowCommand } from './commands/show.js';
@@ -20,7 +28,12 @@ import { registerSignatureCommand } from './commands/signature.js';
 import { registerStatusCommand } from './commands/status.js';
 import { registerTestCommand } from './commands/test.js';
 
-export function createProgram(): Command {
+export interface CliDependencies {
+  readonly auth?: AuthCommandDependencies | undefined;
+  readonly problem?: ProblemCommandDependencies | undefined;
+}
+
+export function createProgram(deps: CliDependencies = {}): Command {
   const program = new Command();
 
   program
@@ -35,6 +48,8 @@ export function createProgram(): Command {
   registerInitCommand(program);
   registerConfigCommand(program);
   registerDoctorCommand(program);
+  registerAuthCommand(program, deps.auth);
+  registerProblemCommand(program, deps.problem);
   registerPickCommand(program);
   registerSetupCommand(program);
   registerListCommand(program);
@@ -51,8 +66,11 @@ export function createProgram(): Command {
   return program;
 }
 
-export async function runCli(argv: readonly string[] = process.argv): Promise<void> {
-  const program = createProgram();
+export async function runCli(
+  argv: readonly string[] = process.argv,
+  deps: CliDependencies = {},
+): Promise<void> {
+  const program = createProgram(deps);
   try {
     await program.parseAsync([...argv]);
   } catch (error) {

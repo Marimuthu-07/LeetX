@@ -1,0 +1,369 @@
+import {
+  isValidHeaderToken,
+  type LeetCodeSessionCredentials,
+} from '../../auth/auth-status.js';
+import {
+  InvalidCredentialsError,
+  ProviderConfigurationError,
+  RemoteProviderUnavailableError,
+  RemoteSchemaError,
+} from '../../core/errors.js';
+
+export const LEETCODE_GRAPHQL_ENDPOINT = 'https://leetcode.com/graphql/';
+export const LEETCODE_REFERER = 'https://leetcode.com/';
+export const DEFAULT_GRAPHQL_TIMEOUT_MS = 10_000;
+export const DEFAULT_LEETCODE_USER_AGENT =
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export interface LeetCodeGraphQLClientOptions {
+  readonly endpoint?: string | undefined;
+  readonly fetch?: FetchLike | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly userAgent?: string | undefined;
+}
+
+export interface LeetCodeGraphQLRequest {
+  readonly query: string;
+  readonly variables?: Readonly<Record<string, unknown>> | undefined;
+  readonly credentials?: LeetCodeSessionCredentials | undefined;
+}
+
+export type LeetCodeGraphQLRawResult =
+  | { readonly kind: 'ok'; readonly status: number; readonly data: Record<string, unknown> }
+  | { readonly kind: 'invalid_credentials_format'; readonly reason: string }
+  | {
+      readonly kind: 'network_error';
+      readonly timedOut: boolean;
+      readonly reason: string;
+      readonly status?: undefined;
+    }
+  | { readonly kind: 'rate_limited'; readonly status: 429; readonly reason: string }
+  | { readonly kind: 'server_error'; readonly status: number; readonly reason: string }
+  | { readonly kind: 'html_challenge'; readonly status: number; readonly reason: string }
+  | { readonly kind: 'redirect'; readonly status: number; readonly reason: string }
+  | {
+      readonly kind: 'http_error';
+      readonly status: number;
+      readonly reason: string;
+      readonly json?: Record<string, unknown> | undefined;
+    }
+  | { readonly kind: 'non_json_content_type'; readonly status: number; readonly reason: string }
+  | { readonly kind: 'malformed_json'; readonly status: number; readonly reason: string }
+  | { readonly kind: 'graphql_errors'; readonly status: number; readonly reason: string }
+  | { readonly kind: 'invalid_payload'; readonly status: number; readonly reason: string };
+
+function validateHttpsEndpoint(rawEndpoint: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawEndpoint);
+  } catch {
+    throw new ProviderConfigurationError('Configured LeetCode endpoint URL is invalid.', 'leetcode');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new ProviderConfigurationError(
+      'LeetCode GraphQL endpoint must use HTTPS.',
+      'leetcode',
+    );
+  }
+  return parsed.toString();
+}
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function looksLikeHtmlChallenge(contentType: string, bodyText: string): boolean {
+  const lowerType = contentType.toLowerCase();
+  if (lowerType.includes('text/html') || lowerType.includes('application/xhtml+xml')) {
+    return true;
+  }
+
+  const sample = bodyText.trimStart().slice(0, 512).toLowerCase();
+  if (
+    sample.startsWith('<!doctype') ||
+    sample.startsWith('<html') ||
+    sample.startsWith('<head') ||
+    sample.startsWith('<script')
+  ) {
+    return true;
+  }
+
+  return (
+    sample.includes('just a moment') ||
+    sample.includes('cf-browser-verification') ||
+    sample.includes('attention required! | cloudflare')
+  );
+}
+
+function hasUnexpectedNonJsonContentType(contentType: string): boolean {
+  const normalized = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (normalized === '' || normalized === 'text/plain') {
+    return false;
+  }
+  return normalized !== 'application/json' && !normalized.endsWith('+json');
+}
+
+function tryParsePlainJson(bodyText: string): Record<string, unknown> | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return undefined;
+  }
+  return isPlainRecord(parsed) ? parsed : undefined;
+}
+
+/**
+ * Shared HTTPS-only transport for LeetCode GraphQL queries with manual redirect handling,
+ * AbortController timeouts, HTML/Cloudflare detection, and sanitized error reporting.
+ * Authentication is optional per request; this client never touches CredentialStore or
+ * LeetCodeAuthService.
+ */
+export class LeetCodeGraphQLClient {
+  readonly endpoint: string;
+  private readonly fetchFn: FetchLike;
+  private readonly timeoutMs: number;
+  private readonly userAgent: string;
+
+  constructor(options: LeetCodeGraphQLClientOptions = {}) {
+    this.endpoint = validateHttpsEndpoint(options.endpoint ?? LEETCODE_GRAPHQL_ENDPOINT);
+    this.fetchFn = options.fetch ?? globalThis.fetch;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_GRAPHQL_TIMEOUT_MS;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new ProviderConfigurationError(
+        'LeetCode GraphQL timeout must be a positive number.',
+        'leetcode',
+      );
+    }
+    this.timeoutMs = timeoutMs;
+    this.userAgent = options.userAgent ?? DEFAULT_LEETCODE_USER_AGENT;
+  }
+
+  async executeRaw(request: LeetCodeGraphQLRequest): Promise<LeetCodeGraphQLRawResult> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Referer: LEETCODE_REFERER,
+      'User-Agent': this.userAgent,
+    };
+
+    if (request.credentials !== undefined) {
+      if (
+        !isValidHeaderToken(request.credentials.leetcodeSession) ||
+        !isValidHeaderToken(request.credentials.csrfToken)
+      ) {
+        return {
+          kind: 'invalid_credentials_format',
+          reason: 'LeetCode credentials failed header format validation.',
+        };
+      }
+      headers['Cookie'] =
+        `LEETCODE_SESSION=${request.credentials.leetcodeSession}; csrftoken=${request.credentials.csrfToken}`;
+      headers['x-csrftoken'] = request.credentials.csrfToken;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, this.timeoutMs);
+
+    let response: Response;
+    try {
+      const payload =
+        request.variables !== undefined
+          ? { query: request.query, variables: request.variables }
+          : { query: request.query };
+
+      response = await this.fetchFn(this.endpoint, {
+        method: 'POST',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify(payload),
+      });
+    } catch (error) {
+      const isAbort =
+        controller.signal.aborted || (error instanceof Error && error.name === 'AbortError');
+      return {
+        kind: 'network_error',
+        timedOut: isAbort,
+        reason: isAbort
+          ? 'LeetCode GraphQL request timed out.'
+          : 'Unable to reach LeetCode GraphQL endpoint.',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (
+      response.type === 'opaqueredirect' ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      return {
+        kind: 'redirect',
+        status: response.status,
+        reason: `LeetCode redirected the GraphQL request (HTTP ${response.status}).`,
+      };
+    }
+
+    const contentType = response.headers.get('content-type') ?? '';
+    let bodyText = '';
+    try {
+      bodyText = await response.text();
+    } catch {
+      return {
+        kind: 'network_error',
+        timedOut: false,
+        reason: 'Failed to read response from LeetCode.',
+      };
+    }
+
+    if (response.status === 429) {
+      return {
+        kind: 'rate_limited',
+        status: 429,
+        reason: 'LeetCode rate-limited the request (HTTP 429).',
+      };
+    }
+
+    if (response.status >= 500) {
+      return {
+        kind: 'server_error',
+        status: response.status,
+        reason: `LeetCode returned a server error (HTTP ${response.status}).`,
+      };
+    }
+
+    if (looksLikeHtmlChallenge(contentType, bodyText)) {
+      return {
+        kind: 'html_challenge',
+        status: response.status,
+        reason: 'LeetCode returned an HTML or anti-bot challenge response.',
+      };
+    }
+
+    if (response.status === 403) {
+      return {
+        kind: 'http_error',
+        status: 403,
+        json: tryParsePlainJson(bodyText),
+        reason: 'LeetCode rejected the request with HTTP 403.',
+      };
+    }
+
+    if (response.status === 401) {
+      return {
+        kind: 'http_error',
+        status: 401,
+        json: tryParsePlainJson(bodyText),
+        reason: 'LeetCode returned HTTP 401.',
+      };
+    }
+
+    if (response.status < 200 || response.status >= 300) {
+      return {
+        kind: 'http_error',
+        status: response.status,
+        reason: `LeetCode returned an unexpected HTTP status (${response.status}).`,
+      };
+    }
+
+    if (hasUnexpectedNonJsonContentType(contentType)) {
+      return {
+        kind: 'non_json_content_type',
+        status: response.status,
+        reason: 'LeetCode returned a non-JSON content type.',
+      };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch {
+      return {
+        kind: 'malformed_json',
+        status: response.status,
+        reason: 'LeetCode returned malformed JSON.',
+      };
+    }
+
+    if (!isPlainRecord(parsed)) {
+      return {
+        kind: 'invalid_payload',
+        status: response.status,
+        reason: 'LeetCode returned an unexpected JSON payload.',
+      };
+    }
+
+    const errors = parsed['errors'];
+    if (Array.isArray(errors) && errors.length > 0) {
+      return {
+        kind: 'graphql_errors',
+        status: response.status,
+        reason: 'LeetCode GraphQL returned errors.',
+      };
+    }
+
+    const data = parsed['data'];
+    if (!isPlainRecord(data)) {
+      return {
+        kind: 'invalid_payload',
+        status: response.status,
+        reason: 'LeetCode response is missing a GraphQL data object.',
+      };
+    }
+
+    return {
+      kind: 'ok',
+      status: response.status,
+      data,
+    };
+  }
+
+  async execute<T = Record<string, unknown>>(
+    request: LeetCodeGraphQLRequest,
+    parseData?: (data: Record<string, unknown>) => T | null,
+  ): Promise<T> {
+    const result = await this.executeRaw(request);
+
+    switch (result.kind) {
+      case 'ok': {
+        if (!parseData) {
+          return result.data as T;
+        }
+        let parsed: T | null;
+        try {
+          parsed = parseData(result.data);
+        } catch {
+          throw new RemoteSchemaError(
+            'leetcode',
+            'LeetCode returned an unexpected GraphQL data structure.',
+          );
+        }
+        if (parsed === null) {
+          throw new RemoteSchemaError(
+            'leetcode',
+            'LeetCode returned an unexpected GraphQL data structure.',
+          );
+        }
+        return parsed;
+      }
+      case 'invalid_credentials_format':
+        throw new InvalidCredentialsError(result.reason);
+      case 'network_error':
+      case 'rate_limited':
+      case 'server_error':
+      case 'html_challenge':
+      case 'redirect':
+      case 'http_error':
+        throw new RemoteProviderUnavailableError('leetcode', result.reason, result.status);
+      case 'non_json_content_type':
+      case 'malformed_json':
+      case 'graphql_errors':
+      case 'invalid_payload':
+        throw new RemoteSchemaError('leetcode', result.reason);
+    }
+  }
+}

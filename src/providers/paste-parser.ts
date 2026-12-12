@@ -141,7 +141,7 @@ function normalizeJavaType(rawType: string): string {
     .trim();
 }
 
-function splitTopLevelCommas(raw: string, contextLabel: string): string[] {
+export function splitTopLevelCommas(raw: string, contextLabel: string): string[] {
   const parts: string[] = [];
   let angle = 0;
   let square = 0;
@@ -502,7 +502,7 @@ function convertSingleQuotedCharLiterals(raw: string): string {
   return out.join('');
 }
 
-function parseLiteralForType(rawValue: string, type: string, context: string): unknown {
+export function parseLiteralForType(rawValue: string, type: string, context: string): unknown {
   const trimmed = rawValue.trim();
   if (!trimmed) {
     throw new ConfigValidationError(`Empty value for ${context} (${type}).`);
@@ -528,7 +528,7 @@ function parseLiteralForType(rawValue: string, type: string, context: string): u
   return parsed;
 }
 
-function parseInputArguments(
+export function parseInputArguments(
   inputText: string,
   params: readonly MethodParameter[],
   exampleIndex: number,

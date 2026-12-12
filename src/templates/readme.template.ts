@@ -30,3 +30,14 @@ export function renderProblemReadme(problem: ProblemMetadata, description?: stri
   lines.push('');
   return lines.join('\n');
 }
+
+export function renderRemoteDescription(
+  problem: ProblemMetadata,
+  descriptionMarkdown: string,
+): string {
+  return [
+    '<!-- Managed by LeetX remote sync. Re-fetching updates this file; keep personal documentation in README.md or notes.md. -->',
+    '',
+    renderProblemReadme(problem, descriptionMarkdown),
+  ].join('\n');
+}

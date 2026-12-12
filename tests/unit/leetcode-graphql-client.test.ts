@@ -1,0 +1,296 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  InvalidCredentialsError,
+  LeetxError,
+  ProviderConfigurationError,
+  RemoteProviderUnavailableError,
+  RemoteSchemaError,
+} from '../../src/core/errors.js';
+import { LeetCodeGraphQLClient as ExportedClient } from '../../src/index.js';
+import {
+  LEETCODE_GRAPHQL_ENDPOINT,
+  LEETCODE_REFERER,
+  LeetCodeGraphQLClient,
+  type FetchLike,
+} from '../../src/providers/leetcode/leetcode-graphql-client.js';
+
+const SENTINEL_SESSION = 'GQL_CLIENT_SESSION_SECRET_777';
+const SENTINEL_CSRF = 'GQL_CLIENT_CSRF_SECRET_666';
+
+describe('LeetCodeGraphQLClient', () => {
+  it('exports LeetCodeGraphQLClient and enforces HTTPS-only endpoint and positive timeout', () => {
+    expect(ExportedClient).toBe(LeetCodeGraphQLClient);
+
+    expect(
+      () => new LeetCodeGraphQLClient({ endpoint: 'http://leetcode.com/graphql/' }),
+    ).toThrow(ProviderConfigurationError);
+    expect(() => new LeetCodeGraphQLClient({ endpoint: 'not-a-url' })).toThrow(
+      ProviderConfigurationError,
+    );
+    expect(() => new LeetCodeGraphQLClient({ timeoutMs: 0 })).toThrow(ProviderConfigurationError);
+    expect(() => new LeetCodeGraphQLClient({ timeoutMs: -5 })).toThrow(
+      ProviderConfigurationError,
+    );
+  });
+
+  it('sends unauthenticated and authenticated POST requests with redirect=manual and parses data', async () => {
+    const fetchMock = vi.fn<FetchLike>(async () => {
+      return new Response(
+        JSON.stringify({
+          data: {
+            question: { titleSlug: 'two-sum' },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    const client = new LeetCodeGraphQLClient({ fetch: fetchMock });
+
+    // Unauthenticated request omits Cookie and x-csrftoken
+    const publicData = await client.execute(
+      {
+        query: 'query q($slug: String!) { question(titleSlug: $slug) { titleSlug } }',
+        variables: { slug: 'two-sum' },
+      },
+      (data) => (typeof data['question'] === 'object' ? data['question'] : null),
+    );
+    expect(publicData).toEqual({ titleSlug: 'two-sum' });
+
+    const [pubUrl, pubInit] = fetchMock.mock.calls[0]!;
+    expect(pubUrl).toBe(LEETCODE_GRAPHQL_ENDPOINT);
+    expect(pubInit?.method).toBe('POST');
+    expect(pubInit?.redirect).toBe('manual');
+    const pubHeaders = pubInit?.headers as Record<string, string>;
+    expect(pubHeaders['Content-Type']).toBe('application/json');
+    expect(pubHeaders['Referer']).toBe(LEETCODE_REFERER);
+    expect(pubHeaders['Cookie']).toBeUndefined();
+    expect(pubHeaders['x-csrftoken']).toBeUndefined();
+    expect(JSON.parse(String(pubInit?.body))).toEqual({
+      query: 'query q($slug: String!) { question(titleSlug: $slug) { titleSlug } }',
+      variables: { slug: 'two-sum' },
+    });
+
+    // Authenticated request attaches Cookie and matching x-csrftoken
+    await client.execute({
+      query: 'query { userStatus { isSignedIn } }',
+      credentials: { leetcodeSession: SENTINEL_SESSION, csrfToken: SENTINEL_CSRF },
+    });
+
+    const [, authInit] = fetchMock.mock.calls[1]!;
+    const authHeaders = authInit?.headers as Record<string, string>;
+    expect(authHeaders['Cookie']).toBe(
+      `LEETCODE_SESSION=${SENTINEL_SESSION}; csrftoken=${SENTINEL_CSRF}`,
+    );
+    expect(authHeaders['x-csrftoken']).toBe(SENTINEL_CSRF);
+  });
+
+  it('rejects malformed credentials before calling fetch', async () => {
+    const fetchMock = vi.fn<FetchLike>();
+    const client = new LeetCodeGraphQLClient({ fetch: fetchMock });
+
+    await expect(
+      client.execute({
+        query: 'query { userStatus { isSignedIn } }',
+        credentials: { leetcodeSession: `bad;${SENTINEL_SESSION}`, csrfToken: SENTINEL_CSRF },
+      }),
+    ).rejects.toBeInstanceOf(InvalidCredentialsError);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('aborts on timeout without automatic retries and throws RemoteProviderUnavailableError', async () => {
+    const abortObserved: boolean[] = [];
+    const fetchMock = vi.fn<FetchLike>(async (_url, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          abortObserved.push(true);
+          const err = new Error(`aborted with ${SENTINEL_SESSION}`);
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    });
+
+    const client = new LeetCodeGraphQLClient({ fetch: fetchMock, timeoutMs: 20 });
+
+    let caught: unknown;
+    try {
+      await client.execute({
+        query: 'query { userStatus { isSignedIn } }',
+        credentials: { leetcodeSession: SENTINEL_SESSION, csrfToken: SENTINEL_CSRF },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(abortObserved).toEqual([true]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(caught).toBeInstanceOf(RemoteProviderUnavailableError);
+    expect(caught).toBeInstanceOf(LeetxError);
+    const err = caught as RemoteProviderUnavailableError;
+    expect(err.code).toBe('REMOTE_PROVIDER_UNAVAILABLE');
+    expect(err.message).toContain('timed out');
+    expect(err.message).not.toContain(SENTINEL_SESSION);
+    expect(err.message).not.toContain(SENTINEL_CSRF);
+    expect(err.cause).toBeUndefined();
+  });
+
+  it('maps redirects, HTTP 429, HTTP 5xx, and Cloudflare HTML (200 & 403) to RemoteProviderUnavailableError', async () => {
+    const responses: Array<{ readonly label: string; readonly make: () => Response; readonly status?: number }> = [
+      {
+        label: 'HTTP 302 redirect',
+        make: () => new Response(null, { status: 302, headers: { location: 'https://leetcode.com/accounts/login/' } }),
+        status: 302,
+      },
+      {
+        label: 'HTTP 429 rate limit',
+        make: () => new Response('Too Many Requests', { status: 429 }),
+        status: 429,
+      },
+      {
+        label: 'HTTP 503 server error',
+        make: () => new Response('Service Unavailable', { status: 503 }),
+        status: 503,
+      },
+      {
+        label: 'HTTP 200 Cloudflare HTML',
+        make: () =>
+          new Response(`<!DOCTYPE html><html>Just a moment... ${SENTINEL_SESSION}</html>`, {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          }),
+        status: 200,
+      },
+      {
+        label: 'HTTP 403 Cloudflare HTML',
+        make: () =>
+          new Response(`<html>Attention Required! | Cloudflare ${SENTINEL_CSRF}</html>`, {
+            status: 403,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+          }),
+        status: 403,
+      },
+    ];
+
+    for (const item of responses) {
+      const fetchMock = vi.fn<FetchLike>(async () => item.make());
+      const client = new LeetCodeGraphQLClient({ fetch: fetchMock });
+
+      let caught: unknown;
+      try {
+        await client.execute({
+          query: 'query { userStatus { isSignedIn } }',
+          credentials: { leetcodeSession: SENTINEL_SESSION, csrfToken: SENTINEL_CSRF },
+        });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(fetchMock, item.label).toHaveBeenCalledTimes(1);
+      expect(caught, item.label).toBeInstanceOf(RemoteProviderUnavailableError);
+      const err = caught as RemoteProviderUnavailableError;
+      expect(err.code, item.label).toBe('REMOTE_PROVIDER_UNAVAILABLE');
+      expect(err.httpStatus, item.label).toBe(item.status);
+      expect(err.message, item.label).not.toContain(SENTINEL_SESSION);
+      expect(err.message, item.label).not.toContain(SENTINEL_CSRF);
+      expect(err.cause, item.label).toBeUndefined();
+    }
+  });
+
+  it('maps malformed JSON, GraphQL errors, and unexpected shapes to RemoteSchemaError without leaking secrets', async () => {
+    const badResponses: Array<{
+      readonly label: string;
+      readonly make: () => Response;
+      readonly parseData?: (data: Record<string, unknown>) => unknown | null;
+    }> = [
+      {
+        label: 'malformed JSON',
+        make: () =>
+          new Response(`{broken ${SENTINEL_SESSION}`, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      },
+      {
+        label: 'GraphQL errors',
+        make: () =>
+          new Response(
+            JSON.stringify({
+              errors: [{ message: `Secret leaked here ${SENTINEL_SESSION} ${SENTINEL_CSRF}` }],
+              data: null,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      },
+      {
+        label: 'non-object JSON array',
+        make: () =>
+          new Response(JSON.stringify([1, 2, 3]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      },
+      {
+        label: 'missing data field',
+        make: () =>
+          new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      },
+      {
+        label: 'non-JSON content type',
+        make: () =>
+          new Response('{"data":{}}', {
+            status: 200,
+            headers: { 'content-type': 'application/xml' },
+          }),
+      },
+      {
+        label: 'custom parser returns null',
+        make: () =>
+          new Response(JSON.stringify({ data: { unexpected: true } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        parseData: () => null,
+      },
+      {
+        label: 'custom parser throws',
+        make: () =>
+          new Response(JSON.stringify({ data: { unexpected: true } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        parseData: () => {
+          throw new Error(`parser exploded with ${SENTINEL_SESSION}`);
+        },
+      },
+    ];
+
+    for (const item of badResponses) {
+      const client = new LeetCodeGraphQLClient({ fetch: async () => item.make() });
+
+      let caught: unknown;
+      try {
+        await client.execute(
+          {
+            query: 'query { userStatus { isSignedIn } }',
+            credentials: { leetcodeSession: SENTINEL_SESSION, csrfToken: SENTINEL_CSRF },
+          },
+          item.parseData,
+        );
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught, item.label).toBeInstanceOf(RemoteSchemaError);
+      const err = caught as RemoteSchemaError;
+      expect(err.code, item.label).toBe('REMOTE_SCHEMA_ERROR');
+      expect(err.message, item.label).not.toContain(SENTINEL_SESSION);
+      expect(err.message, item.label).not.toContain(SENTINEL_CSRF);
+      expect(err.cause, item.label).toBeUndefined();
+    }
+  });
+});
