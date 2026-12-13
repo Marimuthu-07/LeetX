@@ -18,6 +18,7 @@ import {
   isPlainRecord,
   type FetchLike,
 } from './leetcode-graphql-client.js';
+import { isCloudflareChallengeResponse } from './leetcode-cloudflare.js';
 import { LEETCODE_ORIGIN } from './leetcode-submission-client.js';
 import {
   parseLeetCodeSubmissionStatusResponse,
@@ -246,25 +247,6 @@ async function readResponseText(
   return readStreamTextBounded(response.body, signal, maxBytes);
 }
 
-function isCloudflareChallenge(response: Response, bodyText: string): boolean {
-  const cfMitigated = response.headers.get('cf-mitigated')?.toLowerCase() ?? '';
-  if (cfMitigated.includes('challenge')) {
-    return true;
-  }
-
-  const sample = bodyText.trimStart().slice(0, 8192).toLowerCase();
-
-  return (
-    sample.includes('just a moment') ||
-    sample.includes('cf-browser-verification') ||
-    sample.includes('attention required! | cloudflare') ||
-    sample.includes('challenge-platform') ||
-    sample.includes('enable javascript and cookies to continue') ||
-    sample.includes('checking your browser before accessing') ||
-    sample.includes('_cf_chl_opt')
-  );
-}
-
 function hasUnexpectedNonJsonContentType(contentType: string): boolean {
   const normalized = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
   if (normalized === '' || normalized === 'text/plain') {
@@ -447,7 +429,7 @@ export class LeetCodeSubmissionStatusClient {
 
     const contentType = response.headers.get('content-type') ?? '';
 
-    if (isCloudflareChallenge(response, bodyText)) {
+    if (isCloudflareChallengeResponse(response, bodyText)) {
       return {
         kind: 'cloudflare_challenge',
         status: response.status,

@@ -325,6 +325,24 @@ describe('LeetCodeSubmissionClient', () => {
             headers: { 'content-type': 'text/plain', 'cf-mitigated': 'challenge' },
           }),
       },
+      {
+        label: 'HTTP 403 non-JSON text/plain Cloudflare challenge',
+        status: 403,
+        make: () =>
+          new Response(`Attention Required! | Cloudflare (${SENTINEL_SESSION})`, {
+            status: 403,
+            headers: { 'content-type': 'text/plain' },
+          }),
+      },
+      {
+        label: 'HTTP 503 non-JSON text/plain Cloudflare challenge',
+        status: 503,
+        make: () =>
+          new Response('Just a moment... cf-browser-verification challenge-platform', {
+            status: 503,
+            headers: { 'content-type': 'text/plain' },
+          }),
+      },
     ];
 
     for (const item of challengeResponses) {
@@ -343,7 +361,50 @@ describe('LeetCodeSubmissionClient', () => {
     }
   });
 
-  it('classifies ordinary HTML 200 as RemoteSchemaError and ordinary HTML 403 as RemoteProviderUnavailableError without treating content-type alone as Cloudflare', async () => {
+  it('does not misclassify 2xx JSON containing Cloudflare challenge phrases as RemoteChallengeError', async () => {
+    const phrases = [
+      'just a moment',
+      'cf-browser-verification',
+      'challenge-platform',
+      'attention required! | cloudflare',
+      'enable javascript and cookies to continue',
+      '_cf_chl_opt',
+    ];
+
+    for (const phrase of phrases) {
+      const fetchMock = vi.fn<FetchLike>(async () => {
+        return new Response(
+          JSON.stringify({
+            submission_id: 123456,
+            std_output: phrase,
+          }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        );
+      });
+
+      const result = await new LeetCodeSubmissionClient({ fetch: fetchMock }).submit(makeRequest());
+      expect(result, phrase).toEqual({ submissionId: '123456' });
+      expect(fetchMock, phrase).toHaveBeenCalledTimes(1);
+    }
+
+    // Explicit rejection JSON containing challenge-like phrase remains RemoteSubmissionError
+    const rejectionErr = await new LeetCodeSubmissionClient({
+      fetch: async () =>
+        new Response(JSON.stringify({ error: 'Please wait just a moment before resubmitting.' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    })
+      .submit(makeRequest())
+      .catch((e: unknown) => e);
+    expect(rejectionErr).toBeInstanceOf(RemoteSubmissionError);
+    expect(rejectionErr).not.toBeInstanceOf(RemoteChallengeError);
+  });
+
+  it('classifies ordinary HTML 200 as RemoteSubmissionOutcomeUnknownError and ordinary HTML 403 as RemoteProviderUnavailableError without treating content-type alone as Cloudflare', async () => {
     for (const contentType of ['text/html; charset=utf-8', 'application/xhtml+xml']) {
       const html200Fetch = vi.fn<FetchLike>(async () => {
         return new Response(
@@ -360,8 +421,10 @@ describe('LeetCodeSubmissionClient', () => {
         .catch((e: unknown) => e);
 
       expect(html200Fetch, contentType).toHaveBeenCalledTimes(1);
-      expect(err200, contentType).toBeInstanceOf(RemoteSchemaError);
+      expect(err200, contentType).toBeInstanceOf(RemoteSubmissionOutcomeUnknownError);
+      expect(err200, contentType).not.toBeInstanceOf(RemoteSchemaError);
       expect(err200, contentType).not.toBeInstanceOf(RemoteChallengeError);
+      expect((err200 as RemoteSubmissionOutcomeUnknownError).httpStatus, contentType).toBe(200);
       assertNoSecretsInError(err200);
     }
 
@@ -565,36 +628,95 @@ describe('LeetCodeSubmissionClient', () => {
       .submit(makeRequest())
       .catch((e: unknown) => e);
     expect(http200RejectionErr).toBeInstanceOf(RemoteSubmissionError);
+    const http200DetailRejectionErr = await new LeetCodeSubmissionClient({
+      fetch: async () =>
+        new Response(JSON.stringify({ detail: 'Submission limit reached.' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    })
+      .submit(makeRequest())
+      .catch((e: unknown) => e);
+    expect(http200DetailRejectionErr).toBeInstanceOf(RemoteSubmissionError);
   });
 
-  it('maps malformed JSON, non-JSON content types, and unexpected 200 shapes to RemoteSchemaError', async () => {
-    const badResponses = [
-      new Response(`{broken ${SENTINEL_SESSION} ${SENTINEL_CODE}`, {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      }),
-      new Response('{"submission_id": 123}', {
-        status: 200,
-        headers: { 'content-type': 'application/xml' },
-      }),
-      new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      }),
-      new Response(JSON.stringify({ submission_id: 0 }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      }),
+  it('maps ambiguous 2xx responses (non-JSON, malformed/truncated JSON, and unexpected shapes) to RemoteSubmissionOutcomeUnknownError without retrying', async () => {
+    const ambiguousResponses = [
+      {
+        label: 'malformed JSON',
+        make: () =>
+          new Response(`{broken ${SENTINEL_SESSION} ${SENTINEL_CODE}`, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      },
+      {
+        label: 'truncated JSON',
+        make: () =>
+          new Response('{"submission_id": 123', {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      },
+      {
+        label: 'non-JSON content type (application/xml)',
+        make: () =>
+          new Response('{"submission_id": 123}', {
+            status: 200,
+            headers: { 'content-type': 'application/xml' },
+          }),
+      },
+      {
+        label: 'plain-text non-JSON 200 body',
+        make: () =>
+          new Response(`Submission queued ${SENTINEL_SESSION} ${SENTINEL_CODE}`, {
+            status: 200,
+            headers: { 'content-type': 'text/plain' },
+          }),
+      },
+      {
+        label: 'unexpected JSON object shape',
+        make: () =>
+          new Response(JSON.stringify({ ok: true, secret: SENTINEL_SESSION }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      },
+      {
+        label: 'invalid submission_id value',
+        make: () =>
+          new Response(JSON.stringify({ submission_id: 0 }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      },
+      {
+        label: 'non-object JSON array',
+        make: () =>
+          new Response(JSON.stringify([123]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      },
     ];
 
-    for (const res of badResponses) {
-      const fetchMock = vi.fn<FetchLike>(async () => res);
+    for (const item of ambiguousResponses) {
+      const fetchMock = vi.fn<FetchLike>(async () => item.make());
       const err = await new LeetCodeSubmissionClient({ fetch: fetchMock })
         .submit(makeRequest())
         .catch((e: unknown) => e);
 
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(err).toBeInstanceOf(RemoteSchemaError);
+      expect(fetchMock, item.label).toHaveBeenCalledTimes(1);
+      expect(err, item.label).toBeInstanceOf(RemoteSubmissionOutcomeUnknownError);
+      expect(err, item.label).not.toBeInstanceOf(RemoteSchemaError);
+      expect(err, item.label).not.toBeInstanceOf(RemoteSubmissionError);
+      const typed = err as RemoteSubmissionOutcomeUnknownError;
+      expect(typed.code, item.label).toBe('REMOTE_SUBMISSION_OUTCOME_UNKNOWN');
+      expect(typed.httpStatus, item.label).toBe(200);
+      expect(typed.message, item.label).toContain('may have been received and processed remotely');
+      expect(typed.message, item.label).toContain(
+        'Check your remote submissions before attempting to resubmit',
+      );
       assertNoSecretsInError(err);
     }
   });

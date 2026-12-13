@@ -208,6 +208,14 @@ describe('LeetCodeSubmissionStatusClient', () => {
         status: 200,
         headers: { 'content-type': 'text/html' },
       }),
+      new Response('Attention Required! | Cloudflare cf-browser-verification', {
+        status: 403,
+        headers: { 'content-type': 'text/plain' },
+      }),
+      new Response('Just a moment... challenge-platform', {
+        status: 503,
+        headers: { 'content-type': 'text/plain' },
+      }),
     ];
 
     for (const res of challengeCases) {
@@ -249,6 +257,39 @@ describe('LeetCodeSubmissionStatusClient', () => {
     expect(ordinary403Err).not.toBeInstanceOf(RemoteChallengeError);
     expect(ordinary403Err).not.toBeInstanceOf(SessionExpiredError);
     assertNoSecretsInError(ordinary403Err);
+  });
+
+  it('does not misclassify valid 2xx JSON responses containing Cloudflare challenge phrases in output fields', async () => {
+    const challengePhrases = [
+      'just a moment',
+      'cf-browser-verification',
+      'challenge-platform',
+      'attention required! | cloudflare',
+      'enable javascript and cookies to continue',
+      '_cf_chl_opt',
+    ];
+
+    for (const phrase of challengePhrases) {
+      const fetchMock = vi.fn<FetchLike>(async () => {
+        return new Response(
+          JSON.stringify({
+            state: 'SUCCESS',
+            status_code: 11,
+            status_msg: 'Wrong Answer',
+            run_success: true,
+            code_output: phrase,
+            std_output: `program output: ${phrase}`,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      });
+
+      const res = await new LeetCodeSubmissionStatusClient({ fetch: fetchMock }).check(
+        makeRequest(),
+      );
+      expect(res.payload.status_msg, phrase).toBe('Wrong Answer');
+      expect(fetchMock, phrase).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('classifies HTTP 429, conclusive expired-session, non-conclusive 401/403, and HTTP 5xx', async () => {

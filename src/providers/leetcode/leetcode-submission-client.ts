@@ -10,12 +10,12 @@ import {
   RemoteChallengeError,
   RemoteProviderUnavailableError,
   RemoteRateLimitError,
-  RemoteSchemaError,
   RemoteSubmissionError,
   RemoteSubmissionOutcomeUnknownError,
   SessionExpiredError,
   UnsupportedLanguageError,
 } from '../../core/errors.js';
+import { isCloudflareChallengeResponse } from './leetcode-cloudflare.js';
 import {
   DEFAULT_GRAPHQL_TIMEOUT_MS,
   DEFAULT_LEETCODE_USER_AGENT,
@@ -267,25 +267,6 @@ async function readResponseText(response: Response, signal: AbortSignal): Promis
   }
 }
 
-function isCloudflareChallenge(response: Response, bodyText: string): boolean {
-  const cfMitigated = response.headers.get('cf-mitigated')?.toLowerCase() ?? '';
-  if (cfMitigated.includes('challenge')) {
-    return true;
-  }
-
-  const sample = bodyText.trimStart().slice(0, 8192).toLowerCase();
-
-  return (
-    sample.includes('just a moment') ||
-    sample.includes('cf-browser-verification') ||
-    sample.includes('attention required! | cloudflare') ||
-    sample.includes('challenge-platform') ||
-    sample.includes('enable javascript and cookies to continue') ||
-    sample.includes('checking your browser before accessing') ||
-    sample.includes('_cf_chl_opt')
-  );
-}
-
 function hasUnexpectedNonJsonContentType(contentType: string): boolean {
   const normalized = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
   if (normalized === '' || normalized === 'text/plain') {
@@ -517,7 +498,7 @@ export class LeetCodeSubmissionClient {
 
     const contentType = response.headers.get('content-type') ?? '';
 
-    if (isCloudflareChallenge(response, bodyText)) {
+    if (isCloudflareChallengeResponse(response, bodyText)) {
       return {
         kind: 'cloudflare_challenge',
         status: response.status,
@@ -599,7 +580,8 @@ export class LeetCodeSubmissionClient {
       return {
         kind: 'non_json_content_type',
         status: response.status,
-        reason: 'LeetCode returned a non-JSON content type for the submission response.',
+        reason:
+          'LeetCode returned a non-JSON content type for the submission response after a 2xx status; the submission may have been received and processed remotely. Check your remote submissions before attempting to resubmit.',
       };
     }
 
@@ -610,7 +592,8 @@ export class LeetCodeSubmissionClient {
       return {
         kind: 'malformed_json',
         status: response.status,
-        reason: 'LeetCode returned malformed JSON for the submission response.',
+        reason:
+          'LeetCode returned malformed or truncated JSON for the submission response after a 2xx status; the submission may have been received and processed remotely. Check your remote submissions before attempting to resubmit.',
       };
     }
 
@@ -630,14 +613,12 @@ export class LeetCodeSubmissionClient {
         status: response.status,
         submissionId: String(validated.submission_id),
       };
-    } catch (error) {
+    } catch {
       return {
         kind: 'invalid_payload',
         status: response.status,
         reason:
-          error instanceof RemoteSchemaError
-            ? error.message
-            : 'LeetCode returned an unexpected submission response payload.',
+          'LeetCode returned an unexpected or invalid submission response structure after a 2xx status; the submission may have been received and processed remotely. Check your remote submissions before attempting to resubmit.',
       };
     }
   }
@@ -663,7 +644,6 @@ export class LeetCodeSubmissionClient {
       case 'non_json_content_type':
       case 'malformed_json':
       case 'invalid_payload':
-        throw new RemoteSchemaError('leetcode', result.reason);
       case 'redirect':
       case 'network_error':
       case 'body_read_error':
