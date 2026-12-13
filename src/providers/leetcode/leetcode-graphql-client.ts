@@ -67,7 +67,132 @@ function validateHttpsEndpoint(rawEndpoint: string): string {
       'leetcode',
     );
   }
-  return parsed.toString();
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new ProviderConfigurationError(
+      'LeetCode GraphQL endpoint must not include credentials.',
+      'leetcode',
+    );
+  }
+  if (parsed.hostname !== 'leetcode.com') {
+    throw new ProviderConfigurationError(
+      'LeetCode GraphQL endpoint must use hostname leetcode.com.',
+      'leetcode',
+    );
+  }
+  if (parsed.port !== '') {
+    throw new ProviderConfigurationError(
+      'LeetCode GraphQL endpoint must not specify a port.',
+      'leetcode',
+    );
+  }
+  if (parsed.pathname !== '/graphql/') {
+    throw new ProviderConfigurationError(
+      'LeetCode GraphQL endpoint must use path /graphql/.',
+      'leetcode',
+    );
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    throw new ProviderConfigurationError(
+      'LeetCode GraphQL endpoint must not include query parameters or fragments.',
+      'leetcode',
+    );
+  }
+  if (rawEndpoint !== LEETCODE_GRAPHQL_ENDPOINT || parsed.toString() !== LEETCODE_GRAPHQL_ENDPOINT) {
+    throw new ProviderConfigurationError(
+      'LeetCode GraphQL endpoint must match https://leetcode.com/graphql/.',
+      'leetcode',
+    );
+  }
+  return LEETCODE_GRAPHQL_ENDPOINT;
+}
+
+async function readResponseText(response: Response, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) {
+    if (response.body && !response.body.locked) {
+      void response.body.cancel().catch(() => {});
+    }
+    throw new DOMException('The operation was aborted.', 'AbortError');
+  }
+
+  if (response.body === null || response.body === undefined) {
+    return await new Promise<string>((resolve, reject) => {
+      const cleanup = () => {
+        signal.removeEventListener('abort', onAbort);
+      };
+
+      const onAbort = () => {
+        cleanup();
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      try {
+        response.text().then(
+          (text) => {
+            cleanup();
+            resolve(text);
+          },
+          (error: unknown) => {
+            cleanup();
+            reject(error);
+          },
+        );
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
+    });
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  const chunks: string[] = [];
+
+  let rejectOnAbort: ((error: Error) => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    rejectOnAbort = reject;
+  });
+  abortPromise.catch(() => {});
+
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+    rejectOnAbort?.(new DOMException('The operation was aborted.', 'AbortError'));
+  };
+
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    while (true) {
+      if (signal.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      }
+
+      const readPromise = reader.read();
+      readPromise.catch(() => {});
+
+      const { done, value } = await Promise.race([readPromise, abortPromise]);
+      if (signal.aborted) {
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      }
+      if (done) {
+        break;
+      }
+      if (value !== undefined) {
+        chunks.push(decoder.decode(value, { stream: true }));
+      }
+    }
+
+    chunks.push(decoder.decode());
+    return chunks.join('');
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if lock was already released.
+    }
+  }
 }
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -165,60 +290,70 @@ export class LeetCodeGraphQLClient {
     }
 
     const controller = new AbortController();
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       controller.abort();
     }, this.timeoutMs);
 
     let response: Response;
+    let bodyText = '';
     try {
-      const payload =
-        request.variables !== undefined
-          ? { query: request.query, variables: request.variables }
-          : { query: request.query };
+      try {
+        const payload =
+          request.variables !== undefined
+            ? { query: request.query, variables: request.variables }
+            : { query: request.query };
 
-      response = await this.fetchFn(this.endpoint, {
-        method: 'POST',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers,
-        body: JSON.stringify(payload),
-      });
-    } catch (error) {
-      const isAbort =
-        controller.signal.aborted || (error instanceof Error && error.name === 'AbortError');
-      return {
-        kind: 'network_error',
-        timedOut: isAbort,
-        reason: isAbort
-          ? 'LeetCode GraphQL request timed out.'
-          : 'Unable to reach LeetCode GraphQL endpoint.',
-      };
+        response = await this.fetchFn(this.endpoint, {
+          method: 'POST',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers,
+          body: JSON.stringify(payload),
+        });
+      } catch (error) {
+        const isAbort =
+          timedOut ||
+          controller.signal.aborted ||
+          (error instanceof Error && error.name === 'AbortError');
+        return {
+          kind: 'network_error',
+          timedOut: isAbort,
+          reason: isAbort
+            ? 'LeetCode GraphQL request timed out.'
+            : 'Unable to reach LeetCode GraphQL endpoint.',
+        };
+      }
+
+      if (
+        response.type === 'opaqueredirect' ||
+        (response.status >= 300 && response.status < 400)
+      ) {
+        return {
+          kind: 'redirect',
+          status: response.status,
+          reason: `LeetCode redirected the GraphQL request (HTTP ${response.status}).`,
+        };
+      }
+
+      try {
+        bodyText = await readResponseText(response, controller.signal);
+      } catch {
+        const isTimeout = timedOut || controller.signal.aborted;
+        return {
+          kind: 'network_error',
+          timedOut: isTimeout,
+          reason: isTimeout
+            ? 'LeetCode GraphQL request timed out.'
+            : 'Failed to read response from LeetCode.',
+        };
+      }
     } finally {
       clearTimeout(timer);
     }
 
-    if (
-      response.type === 'opaqueredirect' ||
-      (response.status >= 300 && response.status < 400)
-    ) {
-      return {
-        kind: 'redirect',
-        status: response.status,
-        reason: `LeetCode redirected the GraphQL request (HTTP ${response.status}).`,
-      };
-    }
-
     const contentType = response.headers.get('content-type') ?? '';
-    let bodyText = '';
-    try {
-      bodyText = await response.text();
-    } catch {
-      return {
-        kind: 'network_error',
-        timedOut: false,
-        reason: 'Failed to read response from LeetCode.',
-      };
-    }
 
     if (response.status === 429) {
       return {

@@ -431,3 +431,15 @@ export class RemoteConversionError extends LeetxError {
     this.stage = stage;
   }
 }
+
+export class RemoteSubmissionError extends LeetxError {
+  readonly providerId: string;
+
+  constructor(providerId: string, message?: string) {
+    super(
+      'REMOTE_SUBMISSION_ERROR',
+      message ?? `Remote provider "${providerId}" rejected the submission.`,
+    );
+    this.providerId = providerId;
+  }
+}

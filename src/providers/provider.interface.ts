@@ -6,6 +6,7 @@ export interface ProviderCapabilities {
   readonly dailyChallenge: boolean;
   readonly authentication: boolean;
   readonly submission: boolean;
+  readonly submissionStatus?: boolean | undefined;
 }
 
 export interface ProblemSearchQuery {
@@ -50,28 +51,55 @@ export interface AuthProvider {
   logout(): Promise<void>;
 }
 
+export interface RemoteProblemReference {
+  readonly externalId: string;
+  readonly slug?: string | undefined;
+}
+
 export interface SubmissionRequest {
-  readonly problemId: number;
-  readonly slug: string;
-  readonly leetcodeLanguage: string;
+  readonly problem: RemoteProblemReference;
+  readonly languageId: string;
   readonly code: string;
+}
+
+export type RemoteSubmissionStatus =
+  | 'pending'
+  | 'processing'
+  | 'accepted'
+  | 'wrong_answer'
+  | 'time_limit_exceeded'
+  | 'memory_limit_exceeded'
+  | 'runtime_error'
+  | 'compile_error'
+  | 'internal_error'
+  | 'unknown';
+
+export interface SubmissionReceipt {
+  readonly submissionId: string;
+  readonly status: RemoteSubmissionStatus;
+  readonly submittedAt?: string | undefined;
+  readonly detail?: string | undefined;
+  readonly rawStatus?: string | undefined;
+}
+
+export interface SubmissionStatusQuery {
+  readonly submissionId: string;
+  readonly problem?: RemoteProblemReference | undefined;
 }
 
 export interface SubmissionOutcome {
   readonly submissionId: string;
-  readonly status:
-    | 'accepted'
-    | 'wrong_answer'
-    | 'tle'
-    | 'mle'
-    | 'runtime_error'
-    | 'compile_error'
-    | 'unknown';
+  readonly status: RemoteSubmissionStatus;
+  readonly checkedAt?: string | undefined;
   readonly runtimeMs?: number | undefined;
   readonly memoryKb?: number | undefined;
+  readonly passedTestcases?: number | undefined;
+  readonly totalTestcases?: number | undefined;
   readonly detail?: string | undefined;
+  readonly rawStatus?: string | undefined;
 }
 
 export interface SubmissionProvider {
-  submitSolution(request: SubmissionRequest): Promise<SubmissionOutcome>;
+  submitSolution(request: SubmissionRequest): Promise<SubmissionReceipt>;
+  getSubmissionStatus?(query: SubmissionStatusQuery): Promise<SubmissionOutcome>;
 }

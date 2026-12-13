@@ -85,6 +85,40 @@ describe('LeetCodeGraphQLClient', () => {
     expect(authHeaders['x-csrftoken']).toBe(SENTINEL_CSRF);
   });
 
+  it('accepts only the canonical LeetCode GraphQL endpoint and never invokes fetch on rejected endpoints', () => {
+    const validFetch = vi.fn<FetchLike>();
+    const validClient = new LeetCodeGraphQLClient({
+      endpoint: LEETCODE_GRAPHQL_ENDPOINT,
+      fetch: validFetch,
+    });
+    expect(validClient.endpoint).toBe('https://leetcode.com/graphql/');
+
+    const rejectedEndpoints = [
+      { label: 'untrusted HTTPS hostname', endpoint: 'https://evil.example/graphql/' },
+      { label: 'subdomain hostname', endpoint: 'https://sub.leetcode.com/graphql/' },
+      { label: 'unexpected path', endpoint: 'https://leetcode.com/api/graphql/' },
+      { label: 'missing trailing slash', endpoint: 'https://leetcode.com/graphql' },
+      { label: 'dot-segment path', endpoint: 'https://leetcode.com/a/../graphql/' },
+      { label: 'non-default port', endpoint: 'https://leetcode.com:8443/graphql/' },
+      { label: 'explicit default port', endpoint: 'https://leetcode.com:443/graphql/' },
+      { label: 'URL username and password', endpoint: 'https://user:pass@leetcode.com/graphql/' },
+      { label: 'URL username only', endpoint: 'https://user@leetcode.com/graphql/' },
+      { label: 'query string', endpoint: 'https://leetcode.com/graphql/?debug=1' },
+      { label: 'empty query string', endpoint: 'https://leetcode.com/graphql/?' },
+      { label: 'fragment', endpoint: 'https://leetcode.com/graphql/#frag' },
+      { label: 'empty fragment', endpoint: 'https://leetcode.com/graphql/#' },
+    ];
+
+    for (const item of rejectedEndpoints) {
+      const fetchMock = vi.fn<FetchLike>();
+      expect(
+        () => new LeetCodeGraphQLClient({ endpoint: item.endpoint, fetch: fetchMock }),
+        item.label,
+      ).toThrow(ProviderConfigurationError);
+      expect(fetchMock, item.label).not.toHaveBeenCalled();
+    }
+  });
+
   it('rejects malformed credentials before calling fetch', async () => {
     const fetchMock = vi.fn<FetchLike>();
     const client = new LeetCodeGraphQLClient({ fetch: fetchMock });
@@ -131,6 +165,151 @@ describe('LeetCodeGraphQLClient', () => {
     const err = caught as RemoteProviderUnavailableError;
     expect(err.code).toBe('REMOTE_PROVIDER_UNAVAILABLE');
     expect(err.message).toContain('timed out');
+    expect(err.message).not.toContain(SENTINEL_SESSION);
+    expect(err.message).not.toContain(SENTINEL_CSRF);
+    expect(err.cause).toBeUndefined();
+  });
+
+  it('aborts, cancels underlying stream reader, and returns timed-out network_error when response body read stalls', async () => {
+    const streamControllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+    const streams: ReadableStream<Uint8Array>[] = [];
+    let cancelCalls = 0;
+
+    const fetchMock = vi.fn<FetchLike>(async (_url, init) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamControllers.push(controller);
+        },
+        cancel() {
+          cancelCalls += 1;
+        },
+      });
+      streams.push(stream);
+      expect(init?.signal?.aborted).toBe(false);
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const client = new LeetCodeGraphQLClient({ fetch: fetchMock, timeoutMs: 20 });
+
+    try {
+      const rawResult = await client.executeRaw({
+        query: 'query { userStatus { isSignedIn } }',
+        credentials: { leetcodeSession: SENTINEL_SESSION, csrfToken: SENTINEL_CSRF },
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(cancelCalls).toBe(1);
+      expect(streams[0]?.locked).toBe(false);
+      expect(rawResult.kind).toBe('network_error');
+      if (rawResult.kind === 'network_error') {
+        expect(rawResult.timedOut).toBe(true);
+        expect(rawResult.reason).toContain('timed out');
+        expect(rawResult.reason).not.toContain(SENTINEL_SESSION);
+        expect(rawResult.reason).not.toContain(SENTINEL_CSRF);
+      }
+
+      let caught: unknown;
+      try {
+        await client.execute({
+          query: 'query { userStatus { isSignedIn } }',
+          credentials: { leetcodeSession: SENTINEL_SESSION, csrfToken: SENTINEL_CSRF },
+        });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(cancelCalls).toBe(2);
+      expect(streams[1]?.locked).toBe(false);
+      expect(caught).toBeInstanceOf(RemoteProviderUnavailableError);
+      const err = caught as RemoteProviderUnavailableError;
+      expect(err.message).toContain('timed out');
+      expect(err.message).not.toContain(SENTINEL_SESSION);
+      expect(err.message).not.toContain(SENTINEL_CSRF);
+      expect(err.cause).toBeUndefined();
+    } finally {
+      for (const controller of streamControllers) {
+        try {
+          controller.close();
+        } catch {
+          // Ignore if stream is already closed or errored.
+        }
+      }
+    }
+  });
+
+  it('decodes multi-chunk UTF-8 stream bodies and releases reader lock on completion', async () => {
+    const payload = JSON.stringify({ data: { question: { title: 'Two Sum 🚀' } } });
+    const bytes = new TextEncoder().encode(payload);
+    const splitAt = payload.indexOf('🚀') + 2; // Split inside the 4-byte UTF-8 sequence.
+    let streamRef: ReadableStream<Uint8Array> | undefined;
+
+    const fetchMock = vi.fn<FetchLike>(async () => {
+      streamRef = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes.subarray(0, splitAt));
+          controller.enqueue(bytes.subarray(splitAt));
+          controller.close();
+        },
+      });
+      return new Response(streamRef, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const client = new LeetCodeGraphQLClient({ fetch: fetchMock, timeoutMs: 200 });
+    const data = await client.execute({ query: 'query { question { title } }' });
+
+    expect(data).toEqual({ question: { title: 'Two Sum 🚀' } });
+    expect(streamRef?.locked).toBe(false);
+  });
+
+  it('keeps timedOut=false on normal body-read failure and sanitizes error details', async () => {
+    const fetchMock = vi.fn<FetchLike>(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(
+            new Error(`stream failure leaking ${SENTINEL_SESSION} and ${SENTINEL_CSRF}`),
+          );
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const client = new LeetCodeGraphQLClient({ fetch: fetchMock, timeoutMs: 200 });
+
+    const rawResult = await client.executeRaw({
+      query: 'query { userStatus { isSignedIn } }',
+      credentials: { leetcodeSession: SENTINEL_SESSION, csrfToken: SENTINEL_CSRF },
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(rawResult).toEqual({
+      kind: 'network_error',
+      timedOut: false,
+      reason: 'Failed to read response from LeetCode.',
+    });
+
+    let caught: unknown;
+    try {
+      await client.execute({
+        query: 'query { userStatus { isSignedIn } }',
+        credentials: { leetcodeSession: SENTINEL_SESSION, csrfToken: SENTINEL_CSRF },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(RemoteProviderUnavailableError);
+    const err = caught as RemoteProviderUnavailableError;
+    expect(err.message).toBe('Failed to read response from LeetCode.');
     expect(err.message).not.toContain(SENTINEL_SESSION);
     expect(err.message).not.toContain(SENTINEL_CSRF);
     expect(err.cause).toBeUndefined();

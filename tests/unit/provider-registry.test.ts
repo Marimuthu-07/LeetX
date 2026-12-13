@@ -6,18 +6,29 @@ import {
   ProviderCapabilityError,
   ProviderConfigurationError,
   ProviderNotFoundError,
+  RemoteSubmissionError,
 } from '../../src/core/errors.js';
-import { ProviderRegistry as ExportedProviderRegistry } from '../../src/index.js';
+import {
+  ProviderRegistry as ExportedProviderRegistry,
+  RemoteSubmissionError as ExportedRemoteSubmissionError,
+} from '../../src/index.js';
 import {
   ProviderRegistry,
   type RegisteredProvider,
+  type ResolvedProviderCapabilities,
 } from '../../src/providers/provider-registry.js';
 import type {
   AuthProvider,
   ProblemDetail,
   ProblemProvider,
   ProviderCapabilities,
+  RemoteProblemReference,
+  RemoteSubmissionStatus,
+  SubmissionOutcome,
   SubmissionProvider,
+  SubmissionReceipt,
+  SubmissionRequest,
+  SubmissionStatusQuery,
 } from '../../src/providers/provider.interface.js';
 
 function makeDetail(id = 1): ProblemDetail {
@@ -54,6 +65,9 @@ function makeProblemProvider(options?: {
     dailyChallenge: options?.capabilities?.dailyChallenge ?? false,
     authentication: options?.capabilities?.authentication ?? false,
     submission: options?.capabilities?.submission ?? false,
+    ...(options?.capabilities?.submissionStatus !== undefined
+      ? { submissionStatus: options.capabilities.submissionStatus }
+      : {}),
   };
 
   const base: ProblemProvider = {
@@ -90,15 +104,36 @@ function makeAuthProvider(): AuthProvider {
   };
 }
 
-function makeSubmissionProvider(): SubmissionProvider {
-  return {
-    async submitSolution(request) {
+function makeSubmissionProvider(options?: {
+  readonly withStatus?: boolean | undefined;
+  readonly statusToReturn?: RemoteSubmissionStatus | undefined;
+}): SubmissionProvider {
+  const base: SubmissionProvider = {
+    async submitSolution(request: SubmissionRequest): Promise<SubmissionReceipt> {
       return {
-        submissionId: `sub-${request.problemId}`,
-        status: 'accepted',
+        submissionId: `sub-${request.problem.externalId}-${request.languageId}`,
+        status: 'pending',
+        submittedAt: '2026-12-13T00:00:00.000Z',
       };
     },
   };
+
+  if (options?.withStatus) {
+    return {
+      ...base,
+      async getSubmissionStatus(query: SubmissionStatusQuery): Promise<SubmissionOutcome> {
+        return {
+          submissionId: query.submissionId,
+          status: options.statusToReturn ?? 'accepted',
+          checkedAt: '2026-12-13T00:00:02.000Z',
+          runtimeMs: 12,
+          memoryKb: 4096,
+        };
+      },
+    };
+  }
+
+  return base;
 }
 
 describe('ProviderRegistry', () => {
@@ -207,6 +242,7 @@ describe('ProviderRegistry', () => {
       expect(() => registry.getProblemProvider(badId)).toThrow(ProviderConfigurationError);
       expect(() => registry.getAuthProvider(badId)).toThrow(ProviderConfigurationError);
       expect(() => registry.getSubmissionProvider(badId)).toThrow(ProviderConfigurationError);
+      expect(() => registry.getCapabilities(badId)).toThrow(ProviderConfigurationError);
     }
 
     expect(registry.list()).toEqual([]);
@@ -220,6 +256,7 @@ describe('ProviderRegistry', () => {
       () => registry.getProblemProvider('unknown'),
       () => registry.getAuthProvider('unknown'),
       () => registry.getSubmissionProvider('unknown'),
+      () => registry.getCapabilities('unknown'),
     ]) {
       let caught: unknown;
       try {
@@ -237,10 +274,10 @@ describe('ProviderRegistry', () => {
     expect(registry.has('unknown')).toBe(false);
   });
 
-  it('resolves auth and submission providers when capabilities and implementations match', () => {
+  it('resolves auth and submission providers and supports new submission contracts', async () => {
     const registry = new ProviderRegistry();
     const auth = makeAuthProvider();
-    const submission = makeSubmissionProvider();
+    const submission = makeSubmissionProvider({ withStatus: true });
     const problem = makeProblemProvider({
       id: 'leetcode',
       capabilities: {
@@ -248,6 +285,7 @@ describe('ProviderRegistry', () => {
         dailyChallenge: true,
         authentication: true,
         submission: true,
+        submissionStatus: true,
       },
       withDailyChallenge: true,
     });
@@ -255,7 +293,177 @@ describe('ProviderRegistry', () => {
     registry.register({ problem, auth, submission });
 
     expect(registry.getAuthProvider('leetcode')).toBe(auth);
-    expect(registry.getSubmissionProvider('leetcode')).toBe(submission);
+    const resolvedSubmission = registry.getSubmissionProvider('leetcode');
+    expect(resolvedSubmission).toBe(submission);
+
+    const problemRef: RemoteProblemReference = {
+      externalId: '1',
+      slug: 'two-sum',
+    };
+    const receipt = await resolvedSubmission.submitSolution({
+      problem: problemRef,
+      languageId: 'python3',
+      code: 'class Solution:\n    pass\n',
+    });
+    expect(receipt).toEqual({
+      submissionId: 'sub-1-python3',
+      status: 'pending',
+      submittedAt: '2026-12-13T00:00:00.000Z',
+    });
+
+    expect(typeof resolvedSubmission.getSubmissionStatus).toBe('function');
+    const outcome = await resolvedSubmission.getSubmissionStatus!({
+      submissionId: receipt.submissionId,
+      problem: problemRef,
+    });
+    expect(outcome).toEqual({
+      submissionId: 'sub-1-python3',
+      status: 'accepted',
+      checkedAt: '2026-12-13T00:00:02.000Z',
+      runtimeMs: 12,
+      memoryKb: 4096,
+    });
+  });
+
+  it('supports submitSolution-only provider and submissionStatus capability validation matrix', async () => {
+    const registry = new ProviderRegistry();
+
+    // submission: false with no submission implementation
+    registry.register({
+      problem: makeProblemProvider({
+        id: 'local',
+        capabilities: { submission: false },
+      }),
+    });
+    expect(registry.getCapabilities('local')).toEqual({
+      remoteSearch: false,
+      dailyChallenge: false,
+      authentication: false,
+      submission: false,
+      submissionStatus: false,
+    });
+
+    // submission: false with submissionStatus: true -> rejected
+    expect(() =>
+      registry.register({
+        problem: makeProblemProvider({
+          id: 'bad-status-without-sub',
+          capabilities: { submission: false, submissionStatus: true },
+        }),
+      }),
+    ).toThrow(ProviderConfigurationError);
+    expect(registry.has('bad-status-without-sub')).toBe(false);
+
+    // submissionStatus: true without getSubmissionStatus() -> rejected
+    expect(() =>
+      registry.register({
+        problem: makeProblemProvider({
+          id: 'missing-status-method',
+          capabilities: { submission: true, submissionStatus: true },
+        }),
+        submission: makeSubmissionProvider({ withStatus: false }),
+      }),
+    ).toThrow(ProviderConfigurationError);
+    expect(registry.has('missing-status-method')).toBe(false);
+
+    // submissionStatus: false with getSubmissionStatus() -> rejected
+    expect(() =>
+      registry.register({
+        problem: makeProblemProvider({
+          id: 'unexpected-status-method',
+          capabilities: { submission: true, submissionStatus: false },
+        }),
+        submission: makeSubmissionProvider({ withStatus: true }),
+      }),
+    ).toThrow(ProviderConfigurationError);
+    expect(registry.has('unexpected-status-method')).toBe(false);
+
+    // submission: true, submissionStatus: false, submitSolution only -> accepted
+    const submitOnly = makeSubmissionProvider({ withStatus: false });
+    registry.register({
+      problem: makeProblemProvider({
+        id: 'submit-only-explicit',
+        capabilities: { submission: true, submissionStatus: false },
+      }),
+      submission: submitOnly,
+    });
+    expect(registry.getCapabilities('submit-only-explicit')).toEqual({
+      remoteSearch: false,
+      dailyChallenge: false,
+      authentication: false,
+      submission: true,
+      submissionStatus: false,
+    });
+    expect(registry.getSubmissionProvider('submit-only-explicit').getSubmissionStatus).toBeUndefined();
+    const submitOnlyReceipt = await registry.getSubmissionProvider('submit-only-explicit').submitSolution({
+      problem: { externalId: '42' },
+      languageId: 'go',
+      code: 'package solution',
+    });
+    expect(submitOnlyReceipt.submissionId).toBe('sub-42-go');
+    expect(submitOnlyReceipt.status).toBe('pending');
+
+    // Omitted submissionStatus with getSubmissionStatus() -> inferred true
+    const inferredWithStatus = makeSubmissionProvider({
+      withStatus: true,
+      statusToReturn: 'unknown',
+    });
+    registry.register({
+      problem: makeProblemProvider({
+        id: 'inferred-with-status',
+        capabilities: { submission: true },
+      }),
+      submission: inferredWithStatus,
+    });
+    expect(registry.getCapabilities('inferred-with-status').submissionStatus).toBe(true);
+    const unknownOutcome = await registry
+      .getSubmissionProvider('inferred-with-status')
+      .getSubmissionStatus!({ submissionId: 'sub-99' });
+    expect(unknownOutcome.status).toBe('unknown');
+
+    // Omitted submissionStatus without getSubmissionStatus() -> inferred false
+    registry.register({
+      problem: makeProblemProvider({
+        id: 'inferred-without-status',
+        capabilities: { submission: true },
+      }),
+      submission: makeSubmissionProvider({ withStatus: false }),
+    });
+    expect(registry.getCapabilities('inferred-without-status').submissionStatus).toBe(false);
+    expect(registry.getSubmissionProvider('inferred-without-status').getSubmissionStatus).toBeUndefined();
+
+    // getSubmissionStatus: null with omitted submissionStatus -> rejected
+    const malformedSubmission = {
+      ...makeSubmissionProvider({ withStatus: false }),
+      getSubmissionStatus: null,
+    } as unknown as SubmissionProvider;
+    expect(() =>
+      registry.register({
+        problem: makeProblemProvider({
+          id: 'malformed-status-null',
+          capabilities: { submission: true },
+        }),
+        submission: malformedSubmission,
+      }),
+    ).toThrow(ProviderConfigurationError);
+    expect(registry.has('malformed-status-null')).toBe(false);
+
+    // getSubmissionStatus: undefined with omitted submissionStatus -> inferred false
+    const undefinedStatusSubmission = {
+      ...makeSubmissionProvider({ withStatus: false }),
+      getSubmissionStatus: undefined,
+    } as unknown as SubmissionProvider;
+    registry.register({
+      problem: makeProblemProvider({
+        id: 'undefined-status-inferred',
+        capabilities: { submission: true },
+      }),
+      submission: undefinedStatusSubmission,
+    });
+    expect(registry.getCapabilities('undefined-status-inferred').submissionStatus).toBe(false);
+    expect(
+      registry.getSubmissionProvider('undefined-status-inferred').getSubmissionStatus,
+    ).toBeUndefined();
   });
 
   it('rejects unsupported auth or submission capability accessors', () => {
@@ -404,7 +612,7 @@ describe('ProviderRegistry', () => {
   it('snapshots and freezes capabilities without freezing or relying on the original provider object', () => {
     const registry = new ProviderRegistry();
     const auth = makeAuthProvider();
-    const submission = makeSubmissionProvider();
+    const submission = makeSubmissionProvider({ withStatus: true });
     const mutableCapabilities = {
       remoteSearch: true,
       dailyChallenge: true,
@@ -432,6 +640,20 @@ describe('ProviderRegistry', () => {
     expect(registry.getAuthProvider('leetcode')).toBe(auth);
     expect(registry.getSubmissionProvider('leetcode')).toBe(submission);
 
+    const capsSnapshot: ResolvedProviderCapabilities = registry.getCapabilities('leetcode');
+    expect(capsSnapshot).toEqual({
+      remoteSearch: true,
+      dailyChallenge: true,
+      authentication: true,
+      submission: true,
+      submissionStatus: true,
+    });
+    expect(Object.isFrozen(capsSnapshot)).toBe(true);
+    expect(() => {
+      (capsSnapshot as { submissionStatus: boolean }).submissionStatus = false;
+    }).toThrow(TypeError);
+    expect(registry.getCapabilities('leetcode').submissionStatus).toBe(true);
+
     const localCapabilities = {
       remoteSearch: false,
       dailyChallenge: false,
@@ -447,7 +669,41 @@ describe('ProviderRegistry', () => {
     localCapabilities.authentication = true;
     localCapabilities.submission = true;
 
+    expect(registry.getCapabilities('local')).toEqual({
+      remoteSearch: false,
+      dailyChallenge: false,
+      authentication: false,
+      submission: false,
+      submissionStatus: false,
+    });
     expect(() => registry.getAuthProvider('local')).toThrow(ProviderCapabilityError);
     expect(() => registry.getSubmissionProvider('local')).toThrow(ProviderCapabilityError);
+  });
+});
+
+describe('RemoteSubmissionError', () => {
+  it('exports RemoteSubmissionError with REMOTE_SUBMISSION_ERROR code and sanitized properties', () => {
+    expect(ExportedRemoteSubmissionError).toBe(RemoteSubmissionError);
+
+    const defaultErr = new RemoteSubmissionError('leetcode');
+    expect(defaultErr).toBeInstanceOf(RemoteSubmissionError);
+    expect(defaultErr).toBeInstanceOf(LeetxError);
+    expect(defaultErr.name).toBe('RemoteSubmissionError');
+    expect(defaultErr.code).toBe('REMOTE_SUBMISSION_ERROR');
+    expect(defaultErr.exitCode).toBe(1);
+    expect(defaultErr.providerId).toBe('leetcode');
+    expect(defaultErr.message).toBe('Remote provider "leetcode" rejected the submission.');
+    expect(defaultErr.cause).toBeUndefined();
+
+    const customErr = new RemoteSubmissionError(
+      'leetcode',
+      'Submission cooldown active; please wait before submitting again.',
+    );
+    expect(customErr.code).toBe('REMOTE_SUBMISSION_ERROR');
+    expect(customErr.providerId).toBe('leetcode');
+    expect(customErr.message).toBe(
+      'Submission cooldown active; please wait before submitting again.',
+    );
+    expect(customErr.cause).toBeUndefined();
   });
 });

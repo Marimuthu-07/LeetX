@@ -120,7 +120,22 @@ class Solution {
 }
 `;
 
+function createDeferred<T = void>(): {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T | PromiseLike<T>) => void;
+  readonly reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -346,15 +361,37 @@ describe('Phase 4.3.6B-1 Workspace Identity & Ambiguity Hardening', () => {
   it('serializes concurrent pickProblem() calls and setup.applySetup() cleanly without nested-lock deadlock', async () => {
     const { root, storage, problems, setup } = await makeTempWorkspace();
 
-    // Concurrent pickProblem calls for the same ID: first creates, second reuses cleanly
-    const [r1, r2] = await Promise.all([
-      problems.pickProblem({ id: 1, title: 'Two Sum', difficulty: 'easy' }),
-      problems.pickProblem({ id: 1, title: 'Two Sum Ignored', difficulty: 'hard' }),
-    ]);
-    expect([r1.created, r2.created].filter(Boolean)).toHaveLength(1);
-    expect(r1.metadata.title).toBe('Two Sum');
-    expect(r2.metadata.title).toBe('Two Sum');
-    expect(await storage.listProblems(path.join(root, 'problems'))).toHaveLength(1);
+    // Concurrent pickProblem calls for the same ID: first acquires lock and creates,
+    // second runs concurrently and reuses cleanly once the first releases.
+    const origReadConfig = storage.readConfig.bind(storage);
+    const firstPickInsideLock = createDeferred<void>();
+    const releaseFirstPick = createDeferred<void>();
+    vi.spyOn(storage, 'readConfig').mockImplementationOnce(async () => {
+      firstPickInsideLock.resolve();
+      await releaseFirstPick.promise;
+      return origReadConfig();
+    });
+
+    let p1: Promise<Awaited<ReturnType<typeof problems.pickProblem>>> | undefined;
+    let p2: Promise<Awaited<ReturnType<typeof problems.pickProblem>>> | undefined;
+    try {
+      p1 = problems.pickProblem({ id: 1, title: 'Two Sum', difficulty: 'easy' });
+      await Promise.race([firstPickInsideLock.promise, p1]);
+
+      p2 = problems.pickProblem({ id: 1, title: 'Two Sum Ignored', difficulty: 'hard' });
+      releaseFirstPick.resolve();
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect([r1.created, r2.created].filter(Boolean)).toHaveLength(1);
+      expect(r1.created).toBe(true);
+      expect(r2.created).toBe(false);
+      expect(r1.metadata.title).toBe('Two Sum');
+      expect(r2.metadata.title).toBe('Two Sum');
+      expect(await storage.listProblems(path.join(root, 'problems'))).toHaveLength(1);
+    } finally {
+      releaseFirstPick.resolve();
+      await Promise.allSettled([p1, p2]);
+    }
 
     // SetupManager.applySetup() -> ProblemManager.pickProblem() nested reentrant lock does NOT deadlock,
     // and serializes properly with concurrent pickProblem() on the same workspace.
@@ -362,31 +399,43 @@ describe('Phase 4.3.6B-1 Workspace Identity & Ambiguity Hardening', () => {
     const origPick = problems.pickProblem.bind(problems);
     let insideApplyPick = false;
     let pick21CompletedDuringApply = false;
+    const applyEnteredPick = createDeferred<void>();
+    const releaseApplyPick = createDeferred<void>();
 
     vi.spyOn(problems, 'pickProblem').mockImplementationOnce(async (input) => {
       insideApplyPick = true;
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      applyEnteredPick.resolve();
       try {
+        await releaseApplyPick.promise;
         return await origPick(input);
       } finally {
         insideApplyPick = false;
       }
     });
 
-    const applyPromise = setup.applySetup(plan);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(insideApplyPick).toBe(true);
+    let applyPromise: Promise<Awaited<ReturnType<typeof setup.applySetup>>> | undefined;
+    let pick21Promise: Promise<Awaited<ReturnType<typeof problems.pickProblem>>> | undefined;
+    try {
+      applyPromise = setup.applySetup(plan);
+      await Promise.race([applyEnteredPick.promise, applyPromise]);
+      expect(insideApplyPick).toBe(true);
 
-    const pick21Promise = problems.pickProblem({ id: 21, title: 'Merge Two Sorted Lists' }).then((res) => {
-      pick21CompletedDuringApply = !insideApplyPick;
-      return res;
-    });
+      pick21Promise = problems.pickProblem({ id: 21, title: 'Merge Two Sorted Lists' }).then((res) => {
+        pick21CompletedDuringApply = !insideApplyPick;
+        return res;
+      });
 
-    const [setupResult, pick21Result] = await Promise.all([applyPromise, pick21Promise]);
-    expect(setupResult.created).toBe(true);
-    expect(setupResult.metadata.id).toBe(20);
-    expect(pick21Result.created).toBe(true);
-    expect(pick21CompletedDuringApply).toBe(true);
+      releaseApplyPick.resolve();
+
+      const [setupResult, pick21Result] = await Promise.all([applyPromise, pick21Promise]);
+      expect(setupResult.created).toBe(true);
+      expect(setupResult.metadata.id).toBe(20);
+      expect(pick21Result.created).toBe(true);
+      expect(pick21CompletedDuringApply).toBe(true);
+    } finally {
+      releaseApplyPick.resolve();
+      await Promise.allSettled([applyPromise, pick21Promise]);
+    }
   });
 
   it('enforces mutual exclusion on independent callers, parallel siblings, and symlink aliases while keeping distinct roots independent', async () => {

@@ -17,6 +17,14 @@ export interface ProviderRegistration {
   readonly submission?: SubmissionProvider | undefined;
 }
 
+export interface ResolvedProviderCapabilities {
+  readonly remoteSearch: boolean;
+  readonly dailyChallenge: boolean;
+  readonly authentication: boolean;
+  readonly submission: boolean;
+  readonly submissionStatus: boolean;
+}
+
 export interface RegisteredProvider {
   readonly id: string;
   readonly problem: ProblemProvider;
@@ -25,7 +33,7 @@ export interface RegisteredProvider {
 }
 
 interface InternalProviderEntry extends RegisteredProvider {
-  readonly capabilities: ProviderCapabilities;
+  readonly capabilities: ResolvedProviderCapabilities;
 }
 
 function normalizeProviderId(providerId: string): string {
@@ -40,20 +48,23 @@ function requireNonEmptyProviderId(providerId: string): string {
   return normalizedId;
 }
 
-function snapshotCapabilities(capabilities: ProviderCapabilities): ProviderCapabilities {
-  return Object.freeze({
+function snapshotRawCapabilities(capabilities: ProviderCapabilities): ProviderCapabilities {
+  return {
     remoteSearch: capabilities.remoteSearch,
     dailyChallenge: capabilities.dailyChallenge,
     authentication: capabilities.authentication,
     submission: capabilities.submission,
-  });
+    ...(capabilities.submissionStatus !== undefined
+      ? { submissionStatus: capabilities.submissionStatus }
+      : {}),
+  };
 }
 
-function validateCapabilities(
+function validateAndResolveCapabilities(
   providerId: string,
   capabilities: ProviderCapabilities,
   registration: ProviderRegistration,
-): void {
+): ResolvedProviderCapabilities {
   const { problem, auth, submission } = registration;
 
   if (capabilities.authentication && auth === undefined) {
@@ -69,15 +80,46 @@ function validateCapabilities(
     );
   }
 
-  if (capabilities.submission && submission === undefined) {
-    throw new ProviderConfigurationError(
-      `Provider "${providerId}" declares submission capability, but no SubmissionProvider implementation was supplied.`,
-      providerId,
-    );
-  }
   if (!capabilities.submission && submission !== undefined) {
     throw new ProviderConfigurationError(
       `Provider "${providerId}" supplied a SubmissionProvider implementation, but capabilities.submission is false.`,
+      providerId,
+    );
+  }
+  if (!capabilities.submission && capabilities.submissionStatus === true) {
+    throw new ProviderConfigurationError(
+      `Provider "${providerId}" declares submissionStatus capability, but capabilities.submission is false.`,
+      providerId,
+    );
+  }
+  if (
+    capabilities.submission &&
+    (submission === undefined || typeof submission.submitSolution !== 'function')
+  ) {
+    throw new ProviderConfigurationError(
+      `Provider "${providerId}" declares submission capability, but no valid SubmissionProvider implementation was supplied.`,
+      providerId,
+    );
+  }
+
+  const getSubmissionStatusValue = submission?.getSubmissionStatus;
+  if (getSubmissionStatusValue !== undefined && typeof getSubmissionStatusValue !== 'function') {
+    throw new ProviderConfigurationError(
+      `Provider "${providerId}" supplied a non-function getSubmissionStatus property.`,
+      providerId,
+    );
+  }
+
+  const hasSubmissionStatus = typeof getSubmissionStatusValue === 'function';
+  if (capabilities.submissionStatus === true && !hasSubmissionStatus) {
+    throw new ProviderConfigurationError(
+      `Provider "${providerId}" declares submissionStatus capability, but getSubmissionStatus() is not implemented.`,
+      providerId,
+    );
+  }
+  if (capabilities.submissionStatus === false && hasSubmissionStatus) {
+    throw new ProviderConfigurationError(
+      `Provider "${providerId}" implements getSubmissionStatus(), but capabilities.submissionStatus is false.`,
       providerId,
     );
   }
@@ -95,6 +137,18 @@ function validateCapabilities(
       providerId,
     );
   }
+
+  const resolvedSubmissionStatus = capabilities.submission
+    ? (capabilities.submissionStatus ?? hasSubmissionStatus)
+    : false;
+
+  return Object.freeze({
+    remoteSearch: capabilities.remoteSearch,
+    dailyChallenge: capabilities.dailyChallenge,
+    authentication: capabilities.authentication,
+    submission: capabilities.submission,
+    submissionStatus: resolvedSubmissionStatus,
+  });
 }
 
 function snapshotEntry(entry: RegisteredProvider): RegisteredProvider {
@@ -124,8 +178,12 @@ export class ProviderRegistry {
       throw new DuplicateProviderError(normalizedId);
     }
 
-    const capabilities = snapshotCapabilities(registration.problem.capabilities);
-    validateCapabilities(normalizedId, capabilities, registration);
+    const rawCapabilities = snapshotRawCapabilities(registration.problem.capabilities);
+    const capabilities = validateAndResolveCapabilities(
+      normalizedId,
+      rawCapabilities,
+      registration,
+    );
 
     const entry: InternalProviderEntry = Object.freeze({
       id: normalizedId,
@@ -150,6 +208,12 @@ export class ProviderRegistry {
   /** Resolves a registered provider entry snapshot by normalized ID. */
   get(providerId: string): RegisteredProvider {
     return snapshotEntry(this.resolveEntry(providerId));
+  }
+
+  /** Resolves an immutable capability snapshot for the given provider ID. */
+  getCapabilities(providerId: string): ResolvedProviderCapabilities {
+    const entry = this.resolveEntry(providerId);
+    return Object.freeze({ ...entry.capabilities });
   }
 
   /** Resolves the problem provider for the given ID. */
