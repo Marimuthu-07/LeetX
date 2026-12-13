@@ -36,6 +36,8 @@ export * from './providers/leetcode/leetcode-session-validator.js';
 export * from './providers/leetcode/leetcode-submission-client.js';
 export * from './providers/leetcode/leetcode-submission-provider.js';
 export * from './providers/leetcode/leetcode-submission-schemas.js';
+export * from './providers/leetcode/leetcode-submission-status-client.js';
+export * from './providers/leetcode/leetcode-submission-status-schemas.js';
 export * from './providers/paste-parser.js';
 export * from './providers/provider-registry.js';
 export * from './providers/provider.interface.js';

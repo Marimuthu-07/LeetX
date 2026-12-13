@@ -14,9 +14,11 @@ import {
   type LanguageDescriptor,
 } from '../../languages/catalog.js';
 import type {
+  SubmissionOutcome,
   SubmissionProvider,
   SubmissionReceipt,
   SubmissionRequest,
+  SubmissionStatusQuery,
 } from '../provider.interface.js';
 import { isPlainRecord, type FetchLike } from './leetcode-graphql-client.js';
 import { validateLeetCodeSlugInput } from './leetcode-graphql-queries.js';
@@ -25,9 +27,15 @@ import {
   LeetCodeSubmissionClient,
   validateLeetCodeQuestionId,
 } from './leetcode-submission-client.js';
+import {
+  LeetCodeSubmissionStatusClient,
+  validateLeetCodeSubmissionId,
+} from './leetcode-submission-status-client.js';
+import { normalizeLeetCodeSubmissionStatus } from './leetcode-submission-status-schemas.js';
 
 export interface LeetCodeSubmissionProviderOptions {
   readonly client?: LeetCodeSubmissionClient | undefined;
+  readonly statusClient?: LeetCodeSubmissionStatusClient | undefined;
   readonly credentials?: LeetCodeCredentialSource | undefined;
   readonly fetch?: FetchLike | undefined;
   readonly timeoutMs?: number | undefined;
@@ -37,13 +45,15 @@ export interface LeetCodeSubmissionProviderOptions {
 }
 
 /**
- * Remote LeetCode implementation of `SubmissionProvider` for single-shot solution submission.
- * Performs strict pre-flight validation of problem identity, language mapping, source code, and
- * stored credentials before dispatching one HTTPS POST via `LeetCodeSubmissionClient`.
+ * Remote LeetCode implementation of `SubmissionProvider` for single-shot solution submission
+ * and single-shot submission status checking.
+ * Performs strict pre-flight validation of identifiers, language mapping, source code, and
+ * stored credentials before dispatching at most one HTTPS request per call.
  */
 export class LeetCodeSubmissionProvider implements SubmissionProvider {
   readonly id = 'leetcode';
   private readonly client: LeetCodeSubmissionClient;
+  private readonly statusClient: LeetCodeSubmissionStatusClient;
   private readonly credentials?: LeetCodeCredentialSource | undefined;
   private readonly resolveLanguage: (languageId: string) => LanguageDescriptor | undefined;
   private readonly now: () => Date;
@@ -52,6 +62,13 @@ export class LeetCodeSubmissionProvider implements SubmissionProvider {
     this.client =
       options.client ??
       new LeetCodeSubmissionClient({
+        fetch: options.fetch,
+        timeoutMs: options.timeoutMs,
+        userAgent: options.userAgent,
+      });
+    this.statusClient =
+      options.statusClient ??
+      new LeetCodeSubmissionStatusClient({
         fetch: options.fetch,
         timeoutMs: options.timeoutMs,
         userAgent: options.userAgent,
@@ -99,6 +116,47 @@ export class LeetCodeSubmissionProvider implements SubmissionProvider {
       );
     }
 
+    const storedCredentials = await this.requireValidCredentials();
+
+    const result = await this.client.submit({
+      slug: canonicalSlug,
+      questionId,
+      lang: leetcodeLangSlug,
+      typedCode: request.code,
+      credentials: storedCredentials,
+    });
+
+    return {
+      submissionId: result.submissionId,
+      status: 'pending',
+      submittedAt: this.now().toISOString(),
+    };
+  }
+
+  async getSubmissionStatus(query: SubmissionStatusQuery): Promise<SubmissionOutcome> {
+    if (!isPlainRecord(query)) {
+      throw new LeetxError(
+        'INVALID_SUBMISSION_STATUS_QUERY',
+        'Submission status query must be an object containing a valid submissionId.',
+      );
+    }
+
+    const submissionId = validateLeetCodeSubmissionId(query.submissionId);
+    const storedCredentials = await this.requireValidCredentials();
+
+    const checked = await this.statusClient.check({
+      submissionId,
+      credentials: storedCredentials,
+    });
+
+    return normalizeLeetCodeSubmissionStatus({
+      submissionId: checked.submissionId,
+      payload: checked.payload,
+      checkedAt: this.now().toISOString(),
+    });
+  }
+
+  private async requireValidCredentials(): Promise<LeetCodeSessionCredentials> {
     if (this.credentials === undefined) {
       throw new AuthenticationRequiredError();
     }
@@ -116,18 +174,6 @@ export class LeetCodeSubmissionProvider implements SubmissionProvider {
       throw new InvalidCredentialsError();
     }
 
-    const result = await this.client.submit({
-      slug: canonicalSlug,
-      questionId,
-      lang: leetcodeLangSlug,
-      typedCode: request.code,
-      credentials: storedCredentials,
-    });
-
-    return {
-      submissionId: result.submissionId,
-      status: 'pending',
-      submittedAt: this.now().toISOString(),
-    };
+    return storedCredentials;
   }
 }

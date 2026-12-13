@@ -13,7 +13,11 @@ import type { LanguageDescriptor } from '../../src/languages/catalog.js';
 import type { FetchLike } from '../../src/providers/leetcode/leetcode-graphql-client.js';
 import type { LeetCodeCredentialSource } from '../../src/providers/leetcode/leetcode-problem-provider.js';
 import { LeetCodeSubmissionProvider } from '../../src/providers/leetcode/leetcode-submission-provider.js';
-import type { SubmissionRequest } from '../../src/providers/provider.interface.js';
+import { LeetCodeSubmissionStatusClient } from '../../src/providers/leetcode/leetcode-submission-status-client.js';
+import type {
+  SubmissionRequest,
+  SubmissionStatusQuery,
+} from '../../src/providers/provider.interface.js';
 
 const SENTINEL_SESSION = 'PROVIDER_SUBMIT_SESSION_SECRET_444';
 const SENTINEL_CSRF = 'PROVIDER_SUBMIT_CSRF_SECRET_555';
@@ -44,10 +48,10 @@ function assertNoSecretsInError(error: unknown): void {
 }
 
 describe('LeetCodeSubmissionProvider', () => {
-  it('exports LeetCodeSubmissionProvider and does not implement getSubmissionStatus', () => {
+  it('exports LeetCodeSubmissionProvider and exposes getSubmissionStatus', () => {
     expect(ExportedSubmissionProvider).toBe(LeetCodeSubmissionProvider);
     const provider = new LeetCodeSubmissionProvider();
-    expect((provider as { getSubmissionStatus?: unknown }).getSubmissionStatus).toBeUndefined();
+    expect(typeof provider.getSubmissionStatus).toBe('function');
   });
 
   it('submits valid solution using externalId, canonical slug, mapped language slug, and returns pending receipt', async () => {
@@ -287,5 +291,116 @@ describe('LeetCodeSubmissionProvider', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(err).toBeInstanceOf(RemoteSubmissionOutcomeUnknownError);
     assertNoSecretsInError(err);
+  });
+
+  it('checks submission status via single GET without requiring slug and uses injected clock', async () => {
+    const fetchMock = vi.fn<FetchLike>(async () => {
+      return new Response(
+        JSON.stringify({
+          state: 'SUCCESS',
+          status_code: 10,
+          status_msg: 'Accepted',
+          run_success: true,
+          total_correct: 42,
+          total_testcases: 42,
+          runtime: 8,
+          memory: 14200,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    const credentials = validCredentialsSource();
+    const provider = new LeetCodeSubmissionProvider({
+      fetch: fetchMock,
+      credentials,
+      now: () => new Date('2026-12-13T16:00:00.000Z'),
+    });
+
+    const outcome = await provider.getSubmissionStatus({
+      submissionId: '  1482910421 ',
+    });
+
+    expect(outcome).toEqual({
+      submissionId: '1482910421',
+      status: 'accepted',
+      checkedAt: '2026-12-13T16:00:00.000Z',
+      runtimeMs: 8,
+      passedTestcases: 42,
+      totalTestcases: 42,
+      detail: 'Submission was accepted.',
+      rawStatus: 'Accepted',
+    });
+    expect(credentials.getSessionCredentials).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('https://leetcode.com/submissions/detail/1482910421/check/');
+    expect(init?.method).toBe('GET');
+  });
+
+  it('supports injected statusClient and validates status query and credentials before network access', async () => {
+    const fetchMock = vi.fn<FetchLike>();
+    const getCredentialsSpy = vi.fn(async () => ({
+      leetcodeSession: SENTINEL_SESSION,
+      csrfToken: SENTINEL_CSRF,
+    }));
+
+    const provider = new LeetCodeSubmissionProvider({
+      fetch: fetchMock,
+      credentials: { getSessionCredentials: getCredentialsSpy },
+    });
+
+    await expect(
+      provider.getSubmissionStatus(null as unknown as SubmissionStatusQuery),
+    ).rejects.toThrow(LeetxError);
+
+    for (const badId of ['', '0', '-1', '01', 'abc', '12/34']) {
+      await expect(provider.getSubmissionStatus({ submissionId: badId })).rejects.toThrow(
+        InvalidIdentifierError,
+      );
+    }
+
+    expect(getCredentialsSpy).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const noCredsProvider = new LeetCodeSubmissionProvider({ fetch: fetchMock });
+    await expect(
+      noCredsProvider.getSubmissionStatus({ submissionId: '12345' }),
+    ).rejects.toThrow(AuthenticationRequiredError);
+
+    const badCredsProvider = new LeetCodeSubmissionProvider({
+      fetch: fetchMock,
+      credentials: {
+        async getSessionCredentials() {
+          return { leetcodeSession: `bad\n${SENTINEL_SESSION}`, csrfToken: SENTINEL_CSRF };
+        },
+      },
+    });
+    const badCredsErr = await badCredsProvider
+      .getSubmissionStatus({ submissionId: '12345' })
+      .catch((e: unknown) => e);
+    expect(badCredsErr).toBeInstanceOf(InvalidCredentialsError);
+    assertNoSecretsInError(badCredsErr);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const injectedStatusClient = new LeetCodeSubmissionStatusClient({
+      fetch: async () =>
+        new Response(JSON.stringify({ state: 'PENDING' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    const customClientProvider = new LeetCodeSubmissionProvider({
+      statusClient: injectedStatusClient,
+      credentials: validCredentialsSource(),
+      now: () => new Date('2026-12-13T16:05:00.000Z'),
+    });
+    await expect(customClientProvider.getSubmissionStatus({ submissionId: '999' })).resolves.toEqual({
+      submissionId: '999',
+      status: 'pending',
+      checkedAt: '2026-12-13T16:05:00.000Z',
+      detail: 'Submission is queued and pending evaluation.',
+      rawStatus: 'PENDING',
+    });
   });
 });

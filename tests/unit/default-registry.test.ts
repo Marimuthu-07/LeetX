@@ -1,17 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   ProviderCapabilityError,
+  ProviderConfigurationError,
   RemoteSubmissionOutcomeUnknownError,
 } from '../../src/core/errors.js';
 import { createDefaultProviderRegistry } from '../../src/providers/default-registry.js';
 import type { FetchLike } from '../../src/providers/leetcode/leetcode-graphql-client.js';
+import { LeetCodeProblemProvider } from '../../src/providers/leetcode/leetcode-problem-provider.js';
 import { LeetCodeSubmissionProvider } from '../../src/providers/leetcode/leetcode-submission-provider.js';
+import { ProviderRegistry } from '../../src/providers/provider-registry.js';
 
 const SENTINEL_SESSION = 'REGISTRY_SESSION_SECRET_123';
 const SENTINEL_CSRF = 'REGISTRY_CSRF_SECRET_456';
 
 describe('createDefaultProviderRegistry submission integration', () => {
-  it('registers local (submission: false) and leetcode (submission: true, submissionStatus: false) without eager auth or network calls', () => {
+  it('registers local (submission: false) and leetcode (submission: true, submissionStatus: true) without eager auth or network calls', () => {
     const createAuthSpy = vi.fn();
     const fetchSpy = vi.fn<FetchLike>();
 
@@ -34,15 +37,74 @@ describe('createDefaultProviderRegistry submission integration', () => {
       dailyChallenge: true,
       authentication: true,
       submission: true,
-      submissionStatus: false,
+      submissionStatus: true,
     });
 
     const submissionProvider = registry.getSubmissionProvider('leetcode');
     expect(submissionProvider).toBeInstanceOf(LeetCodeSubmissionProvider);
-    expect(submissionProvider.getSubmissionStatus).toBeUndefined();
+    expect(typeof submissionProvider.getSubmissionStatus).toBe('function');
 
     expect(createAuthSpy).not.toHaveBeenCalled();
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('reuses lazy getAuth() credentials and preserves fetch/userAgent DI for getSubmissionStatus and rejects capability mismatches', async () => {
+    const fetchMock = vi.fn<FetchLike>(async () => {
+      return new Response(
+        JSON.stringify({
+          state: 'SUCCESS',
+          status_code: 10,
+          status_msg: 'Accepted',
+          run_success: true,
+          runtime: 10,
+          memory: 15000,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    const registry = createDefaultProviderRegistry({
+      fetch: fetchMock,
+      userAgent: 'LeetX-Status-Registry/1.0',
+      credentials: {
+        getSessionCredentials: async () => ({
+          leetcodeSession: SENTINEL_SESSION,
+          csrfToken: SENTINEL_CSRF,
+        }),
+      },
+    });
+
+    const outcome = await registry.getSubmissionProvider('leetcode').getSubmissionStatus!({
+      submissionId: '555666',
+    });
+    expect(outcome.submissionId).toBe('555666');
+    expect(outcome.status).toBe('accepted');
+    expect(outcome.runtimeMs).toBe(10);
+    expect(outcome.memoryKb).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe('https://leetcode.com/submissions/detail/555666/check/');
+    expect(init?.method).toBe('GET');
+    expect((init?.headers as Record<string, string>)['User-Agent']).toBe(
+      'LeetX-Status-Registry/1.0',
+    );
+
+    // Capability mismatch: LeetCodeProblemProvider declares submissionStatus: true, but supplied
+    // SubmissionProvider lacks getSubmissionStatus().
+    const mismatchRegistry = new ProviderRegistry();
+    expect(() =>
+      mismatchRegistry.register({
+        problem: new LeetCodeProblemProvider(),
+        auth: {
+          isAuthenticated: async () => false,
+          loginInteractive: async () => {},
+          logout: async () => {},
+        },
+        submission: {
+          submitSolution: async () => ({ submissionId: '1', status: 'pending' }),
+        },
+      }),
+    ).toThrow(ProviderConfigurationError);
   });
 
   it('reuses lazy getAuth() credentials and preserves fetch, timeoutMs, and userAgent DI for submission', async () => {
