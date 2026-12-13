@@ -861,7 +861,7 @@ export class ProblemManager {
   private async allocateWorkspaceIdForRemote(
     allProblems: readonly StoredProblemRecord[],
     problemsRoot: string,
-    externalId: string,
+    frontendId: string,
     slug: string,
     padWidth: number,
   ): Promise<{ readonly workspaceId: number; readonly dirName: string }> {
@@ -879,8 +879,8 @@ export class ProblemManager {
       );
     };
 
-    if (POSITIVE_INT_STRING_REGEX.test(externalId)) {
-      const preferred = Number(externalId);
+    if (POSITIVE_INT_STRING_REGEX.test(frontendId)) {
+      const preferred = Number(frontendId);
       if (Number.isSafeInteger(preferred) && preferred > 0 && !existingIds.has(preferred)) {
         const preferredDir = formatValidatedProblemDirName(preferred, slug, padWidth);
         if (!hasDiskCollision(preferred, preferredDir)) {
@@ -928,7 +928,7 @@ export class ProblemManager {
     const { workspaceId, dirName } = await this.allocateWorkspaceIdForRemote(
       params.allProblems,
       params.problemsRoot,
-      params.externalId,
+      params.detail.frontendId,
       params.detail.slug,
       params.config.problemIdPadWidth,
     );

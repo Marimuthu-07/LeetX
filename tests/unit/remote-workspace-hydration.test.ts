@@ -826,4 +826,139 @@ describe('Phase 4.3.6B-2 Atomic Remote Workspace Hydration', () => {
       args: [[7, 7], 14],
     });
   });
+
+  it('uses detail.frontendId for workspace numbering when externalId diverges while preserving source.externalId', async () => {
+    const { problems } = await makeWorkspace();
+
+    const result = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '2900',
+      detail: makeProblemDetail({
+        id: 2900,
+        frontendId: '2696',
+        slug: 'some-problem',
+        title: 'Some Problem',
+      }),
+    });
+
+    expect(result.created).toBe(true);
+    expect(result.workspaceId).toBe(2696);
+    expect(path.basename(result.problemDir)).toBe('2696-some-problem');
+    expect(result.metadata.frontendId).toBe('2696');
+    expect(result.metadata.source.externalId).toBe('2900');
+
+    const resolved = await problems.resolveProblem('leetcode:2900');
+    expect(resolved.metadata.id).toBe(2696);
+  });
+
+  it('falls back safely when detail.frontendId collides with an existing local workspace problem', async () => {
+    const { storage, problems } = await makeWorkspace();
+
+    const localPick = await problems.pickProblem({
+      id: 2696,
+      title: 'Existing Local Problem',
+      slug: 'existing-local-problem',
+    });
+    const localNotesPath = path.join(localPick.problemDir, NOTES_FILE_NAME);
+    await writeFile(localNotesPath, '# Keep my local notes\n', 'utf8');
+
+    const result = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '2900',
+      detail: makeProblemDetail({
+        id: 2900,
+        frontendId: '2696',
+        slug: 'some-problem',
+        title: 'Some Problem',
+      }),
+    });
+
+    expect(result.created).toBe(true);
+    expect(result.workspaceId).toBe(2697);
+    expect(path.basename(result.problemDir)).toBe('2697-some-problem');
+    expect(result.metadata.frontendId).toBe('2696');
+    expect(result.metadata.source.externalId).toBe('2900');
+    expect(await readFile(localNotesPath, 'utf8')).toBe('# Keep my local notes\n');
+    expect((await storage.readProblem(localPick.problemDir)).title).toBe('Existing Local Problem');
+  });
+
+  it('falls back to maxExistingId + 1 for non-numeric frontendId even when externalId is numeric', async () => {
+    const { problems } = await makeWorkspace();
+
+    await problems.pickProblem({
+      id: 50,
+      title: 'Existing Problem 50',
+      slug: 'existing-50',
+    });
+
+    const result = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '2901',
+      detail: makeProblemDetail({
+        id: 2901,
+        frontendId: 'LCR 001',
+        slug: 'lcr-001',
+        title: 'LCR 001',
+      }),
+    });
+
+    expect(result.created).toBe(true);
+    expect(result.workspaceId).toBe(51);
+    expect(path.basename(result.problemDir)).toBe('0051-lcr-001');
+    expect(result.metadata.frontendId).toBe('LCR 001');
+    expect(result.metadata.source.externalId).toBe('2901');
+  });
+
+  it('ignores unsafe numeric frontendId greater than Number.MAX_SAFE_INTEGER and uses fallback', async () => {
+    const { problems } = await makeWorkspace();
+
+    await problems.pickProblem({
+      id: 10,
+      title: 'Existing Problem 10',
+      slug: 'existing-10',
+    });
+
+    const unsafeFrontendId = String(BigInt(Number.MAX_SAFE_INTEGER) + 1n);
+    const result = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '2902',
+      detail: makeProblemDetail({
+        id: 2902,
+        frontendId: unsafeFrontendId,
+        slug: 'unsafe-frontend-id',
+        title: 'Unsafe Frontend ID',
+      }),
+    });
+
+    expect(result.created).toBe(true);
+    expect(result.workspaceId).toBe(11);
+    expect(path.basename(result.problemDir)).toBe('0011-unsafe-frontend-id');
+    expect(result.metadata.frontendId).toBe(unsafeFrontendId);
+    expect(result.metadata.source.externalId).toBe('2902');
+  });
+
+  it('prevents overwriting an existing directory on disk whose prefix collides with detail.frontendId', async () => {
+    const { root, problems } = await makeWorkspace();
+
+    const collidingDiskDir = path.join(root, 'problems', '2696-untracked-user-dir');
+    await mkdir(collidingDiskDir, { recursive: true });
+    const preservedFile = path.join(collidingDiskDir, 'user-scratch.txt');
+    await writeFile(preservedFile, 'do not overwrite', 'utf8');
+
+    const result = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '2900',
+      detail: makeProblemDetail({
+        id: 2900,
+        frontendId: '2696',
+        slug: 'some-problem',
+        title: 'Some Problem',
+      }),
+    });
+
+    expect(result.created).toBe(true);
+    expect(result.workspaceId).toBe(1);
+    expect(path.basename(result.problemDir)).toBe('0001-some-problem');
+    expect(await readFile(preservedFile, 'utf8')).toBe('do not overwrite');
+  });
 });
