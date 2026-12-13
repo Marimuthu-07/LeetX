@@ -9,90 +9,20 @@ const CHECKED_AT = '2026-12-13T15:30:00.000Z';
 const SENTINEL_SECRET = 'STATUS_SCHEMA_SECRET_777';
 
 describe('leetcode-submission-status-schemas', () => {
-  it('normalizes pending and started/processing states without requiring optional metrics', () => {
-    const pendingPayload = parseLeetCodeSubmissionStatusResponse({
-      state: 'PENDING',
-    });
-    expect(
-      normalizeLeetCodeSubmissionStatus({
-        submissionId: '1001',
-        payload: pendingPayload,
-        checkedAt: CHECKED_AT,
-      }),
-    ).toEqual({
-      submissionId: '1001',
-      status: 'pending',
-      checkedAt: CHECKED_AT,
-      detail: 'Submission is queued and pending evaluation.',
-      rawStatus: 'PENDING',
-    });
-
-    for (const startedState of ['STARTED', 'RUNNING']) {
-      const startedPayload = parseLeetCodeSubmissionStatusResponse({
-        state: startedState,
-        status_msg: null,
-        runtime: null,
-        memory: null,
-        total_correct: null,
-        total_testcases: null,
-      });
-      expect(
-        normalizeLeetCodeSubmissionStatus({
-          submissionId: '1002',
-          payload: startedPayload,
-          checkedAt: CHECKED_AT,
-        }),
-      ).toEqual({
-        submissionId: '1002',
-        status: 'processing',
-        checkedAt: CHECKED_AT,
-        detail: 'Submission is currently being evaluated.',
-        rawStatus: startedState,
-      });
-    }
-
-    const consistentNonTerminalCases = [
-      { state: 'PENDING', status_msg: 'Pending', expected: 'pending', rawStatus: 'Pending' },
-      { state: 'STARTED', status_msg: 'Started', expected: 'processing', rawStatus: 'Started' },
-      { state: 'RUNNING', status_msg: 'Running', expected: 'processing', rawStatus: 'Running' },
-    ] as const;
-
-    for (const item of consistentNonTerminalCases) {
-      const payload = parseLeetCodeSubmissionStatusResponse({
-        state: item.state,
-        status_msg: item.status_msg,
-      });
-      expect(
-        normalizeLeetCodeSubmissionStatus({
-          submissionId: '1003',
-          payload,
-          checkedAt: CHECKED_AT,
-        }),
-      ).toEqual({
-        submissionId: '1003',
-        status: item.expected,
-        checkedAt: CHECKED_AT,
-        detail:
-          item.expected === 'pending'
-            ? 'Submission is queued and pending evaluation.'
-            : 'Submission is currently being evaluated.',
-        rawStatus: item.rawStatus,
-      });
-    }
-  });
-
-  it('normalizes all explicit terminal verdicts, maps verified metrics, and omits unverified memoryKb', () => {
+  it('normalizes verified GraphQL Accepted submissionDetails including runtimeMs, memoryKb, and testcase counts', () => {
     const acceptedPayload = parseLeetCodeSubmissionStatusResponse({
-      state: 'SUCCESS',
-      status_code: 10,
-      status_msg: 'Accepted',
-      run_success: true,
-      total_correct: 63,
-      total_testcases: 63,
-      runtime: 14,
-      memory: 16500000,
-      unrelated_extra_field: 'ignored',
+      submissionDetails: {
+        runtime: 45,
+        memory: 47032000,
+        statusCode: 10,
+        totalCorrect: 65,
+        totalTestcases: 65,
+        lang: { name: 'java' },
+        question: { questionId: '1', titleSlug: 'two-sum' },
+        unrelated_extra_field: 'ignored',
+      },
     });
+
     expect(
       normalizeLeetCodeSubmissionStatus({
         submissionId: '2001',
@@ -103,56 +33,106 @@ describe('leetcode-submission-status-schemas', () => {
       submissionId: '2001',
       status: 'accepted',
       checkedAt: CHECKED_AT,
-      runtimeMs: 14,
-      passedTestcases: 63,
-      totalTestcases: 63,
+      runtimeMs: 45,
+      memoryKb: 47032,
+      passedTestcases: 65,
+      totalTestcases: 65,
       detail: 'Submission was accepted.',
-      rawStatus: 'Accepted',
+      rawStatus: '10',
     });
 
-    const terminalCases = [
-      { status_code: 11, status_msg: 'Wrong Answer', expected: 'wrong_answer' },
-      { status_code: 14, status_msg: 'Time Limit Exceeded', expected: 'time_limit_exceeded' },
-      { status_code: 12, status_msg: 'Memory Limit Exceeded', expected: 'memory_limit_exceeded' },
-      { status_code: 15, status_msg: 'Runtime Error', expected: 'runtime_error' },
-      { status_code: 20, status_msg: 'Compile Error', expected: 'compile_error' },
-      { status_code: undefined, status_msg: 'Internal Error', expected: 'internal_error' },
+    // Zero runtime and zero/fractional-decimal memory bytes remain valid and convert consistently (1 KB = 1000 bytes).
+    const zeroPayload = parseLeetCodeSubmissionStatusResponse({
+      submissionDetails: {
+        runtime: 0,
+        memory: 0,
+        statusCode: 10,
+        totalCorrect: 1,
+        totalTestcases: 1,
+      },
+    });
+    expect(
+      normalizeLeetCodeSubmissionStatus({
+        submissionId: '2003',
+        payload: zeroPayload,
+        checkedAt: CHECKED_AT,
+      }),
+    ).toMatchObject({
+      status: 'accepted',
+      runtimeMs: 0,
+      memoryKb: 0,
+    });
+
+    const roundedMemoryPayload = parseLeetCodeSubmissionStatusResponse({
+      submissionDetails: {
+        runtime: 12,
+        memory: 1500,
+        statusCode: 10,
+        totalCorrect: 1,
+        totalTestcases: 1,
+      },
+    });
+    expect(
+      normalizeLeetCodeSubmissionStatus({
+        submissionId: '2004',
+        payload: roundedMemoryPayload,
+        checkedAt: CHECKED_AT,
+      }).memoryKb,
+    ).toBe(2);
+  });
+
+  it('normalizes every supported non-Accepted verdict from statusCode', () => {
+    const nonAcceptedCases = [
+      { statusCode: 11, expected: 'wrong_answer', totalCorrect: 12, totalTestcases: 65 },
+      { statusCode: 12, expected: 'memory_limit_exceeded', totalCorrect: 50, totalTestcases: 65 },
+      { statusCode: 14, expected: 'time_limit_exceeded', totalCorrect: 30, totalTestcases: 65 },
+      { statusCode: 15, expected: 'runtime_error', totalCorrect: 0, totalTestcases: 65 },
+      { statusCode: 20, expected: 'compile_error', totalCorrect: null, totalTestcases: null },
     ] as const;
 
-    for (const item of terminalCases) {
+    for (const item of nonAcceptedCases) {
       const payload = parseLeetCodeSubmissionStatusResponse({
-        state: 'SUCCESS',
-        ...(item.status_code !== undefined ? { status_code: item.status_code } : {}),
-        status_msg: item.status_msg,
+        submissionDetails: {
+          statusCode: item.statusCode,
+          runtime: null,
+          memory: null,
+          totalCorrect: item.totalCorrect,
+          totalTestcases: item.totalTestcases,
+          lang: { name: 'java' },
+          question: { questionId: '1', titleSlug: 'two-sum' },
+        },
       });
       const outcome = normalizeLeetCodeSubmissionStatus({
         submissionId: '2002',
         payload,
         checkedAt: CHECKED_AT,
       });
-      expect(outcome.status, item.status_msg).toBe(item.expected);
-      expect(outcome.rawStatus, item.status_msg).toBe(item.status_msg);
-      expect(outcome.runtimeMs, item.status_msg).toBeUndefined();
-      expect(outcome.memoryKb, item.status_msg).toBeUndefined();
-      expect(outcome.passedTestcases, item.status_msg).toBeUndefined();
-      expect(outcome.totalTestcases, item.status_msg).toBeUndefined();
+
+      expect(outcome.status, String(item.statusCode)).toBe(item.expected);
+      expect(outcome.rawStatus, String(item.statusCode)).toBe(String(item.statusCode));
+      expect(outcome.runtimeMs, String(item.statusCode)).toBeUndefined();
+      expect(outcome.memoryKb, String(item.statusCode)).toBeUndefined();
+      if (item.totalCorrect === null) {
+        expect(outcome.passedTestcases, String(item.statusCode)).toBeUndefined();
+        expect(outcome.totalTestcases, String(item.statusCode)).toBeUndefined();
+      } else {
+        expect(outcome.passedTestcases, String(item.statusCode)).toBe(item.totalCorrect);
+        expect(outcome.totalTestcases, String(item.statusCode)).toBe(item.totalTestcases);
+      }
     }
   });
 
-  it('does not infer acceptance from generic SUCCESS state or unmapped numeric/verdict codes (including 13 and 16)', () => {
-    for (const nonAccepted of [
-      { state: 'SUCCESS' },
-      { state: 'SUCCESS', run_success: true },
-      { state: 'SUCCESS', status_msg: 'Output Limit Exceeded' },
-      { state: 'SUCCESS', status_code: 13 },
-      { state: 'SUCCESS', status_code: 13, status_msg: 'Output Limit Exceeded' },
-      { state: 'SUCCESS', status_code: 13, status_msg: 'Accepted' },
-      { state: 'SUCCESS', status_code: 13, status_msg: 'Wrong Answer' },
-      { state: 'SUCCESS', status_code: 16 },
-      { state: 'SUCCESS', status_msg: 'Custom Future Verdict' },
-      { state: 'SUCCESS', status_code: 99 },
-    ]) {
-      const payload = parseLeetCodeSubmissionStatusResponse(nonAccepted);
+  it('maps unknown status codes to unknown and never infers Accepted from runtime or testcase counts alone', () => {
+    for (const statusCode of [0, 13, 16, 99]) {
+      const payload = parseLeetCodeSubmissionStatusResponse({
+        submissionDetails: {
+          statusCode,
+          runtime: 45,
+          memory: 47032000,
+          totalCorrect: 65,
+          totalTestcases: 65,
+        },
+      });
       const outcome = normalizeLeetCodeSubmissionStatus({
         submissionId: '3001',
         payload,
@@ -160,71 +140,20 @@ describe('leetcode-submission-status-schemas', () => {
       });
       expect(outcome.status).toBe('unknown');
       expect(outcome.status).not.toBe('accepted');
+      expect(outcome.rawStatus).toBe(String(statusCode));
     }
-
-    const unrecognizedVerdict = parseLeetCodeSubmissionStatusResponse({
-      state: 'SUCCESS',
-      status_msg: 'Output Limit Exceeded',
-    });
-    expect(
-      normalizeLeetCodeSubmissionStatus({
-        submissionId: '3002',
-        payload: unrecognizedVerdict,
-        checkedAt: CHECKED_AT,
-      }).rawStatus,
-    ).toBe('Output Limit Exceeded');
   });
 
-  it('maps contradictory state/verdict combinations to unknown instead of guessing', () => {
+  it('maps contradictory Accepted testcase counts to unknown while preserving valid Accepted outcomes', () => {
     const contradictoryCases = [
-      { state: 'PENDING', status_msg: 'Accepted' },
-      { state: 'PENDING', status_msg: 'Accepted', status_code: 10 },
-      { state: 'PENDING', status_msg: 'Running' },
-      { state: 'PENDING', status_msg: 'Unfamiliar Status' },
-      { state: 'STARTED', status_msg: 'Wrong Answer', status_code: 11 },
-      { state: 'RUNNING', status_msg: 'Wrong Answer' },
-      { state: 'RUNNING', status_msg: 'Pending' },
-      { state: 'FAILURE', status_msg: 'Accepted', status_code: 10 },
-      { state: 'SUCCESS', status_msg: 'Accepted', status_code: 11 },
-      { state: 'SUCCESS', status_msg: 'Wrong Answer', status_code: 10 },
-      { state: 'SUCCESS', status_msg: 'Accepted', status_code: 10, run_success: false },
-      {
-        state: 'SUCCESS',
-        status_msg: 'Accepted',
-        status_code: 10,
-        run_success: true,
-        total_correct: 4,
-        total_testcases: 10,
-      },
-      {
-        state: 'SUCCESS',
-        status_msg: 'Accepted',
-        status_code: 10,
-        run_success: true,
-        total_correct: 45,
-        total_testcases: 42,
-      },
-      {
-        state: 'SUCCESS',
-        status_msg: 'Accepted',
-        status_code: 10,
-        run_success: true,
-        total_correct: 1,
-        total_testcases: 0,
-      },
-      {
-        state: 'SUCCESS',
-        status_msg: 'Accepted',
-        status_code: 10,
-        run_success: true,
-        total_correct: 0,
-        total_testcases: 0,
-      },
-      { state: 'SUCCESS', status_msg: 'Unknown Verdict', status_code: 10 },
+      { statusCode: 10, totalCorrect: 4, totalTestcases: 10 },
+      { statusCode: 10, totalCorrect: 45, totalTestcases: 42 },
+      { statusCode: 10, totalCorrect: 1, totalTestcases: 0 },
+      { statusCode: 10, totalCorrect: 0, totalTestcases: 0 },
     ];
 
-    for (const raw of contradictoryCases) {
-      const payload = parseLeetCodeSubmissionStatusResponse(raw);
+    for (const details of contradictoryCases) {
+      const payload = parseLeetCodeSubmissionStatusResponse({ submissionDetails: details });
       const outcome = normalizeLeetCodeSubmissionStatus({
         submissionId: '4001',
         payload,
@@ -233,13 +162,13 @@ describe('leetcode-submission-status-schemas', () => {
       expect(outcome.status).toBe('unknown');
     }
 
-    // Accepted with matching counts (42/42) or either count absent preserves accepted verdict.
-    for (const validAccepted of [
-      { state: 'SUCCESS', status_msg: 'Accepted', status_code: 10, total_correct: 42, total_testcases: 42 },
-      { state: 'SUCCESS', status_msg: 'Accepted', status_code: 10, total_correct: 42 },
-      { state: 'SUCCESS', status_msg: 'Accepted', status_code: 10, total_testcases: 42 },
+    for (const validDetails of [
+      { statusCode: 10, totalCorrect: 42, totalTestcases: 42 },
+      { statusCode: 10, totalCorrect: 42, totalTestcases: null },
+      { statusCode: 10, totalCorrect: null, totalTestcases: 42 },
+      { statusCode: 10 },
     ]) {
-      const payload = parseLeetCodeSubmissionStatusResponse(validAccepted);
+      const payload = parseLeetCodeSubmissionStatusResponse({ submissionDetails: validDetails });
       const outcome = normalizeLeetCodeSubmissionStatus({
         submissionId: '4002',
         payload,
@@ -249,30 +178,42 @@ describe('leetcode-submission-status-schemas', () => {
     }
   });
 
-  it('omits unsafe or unbounded rawStatus strings without throwing on structurally valid payloads', () => {
-    const unsafeRawValues = [
-      'A'.repeat(200),
-      'Status\r\nInjected: header',
-      '<script>alert(1)</script>',
-      'status;LEETCODE_SESSION=secret',
-    ];
+  it('strips unexpected private fields such as submitted code and never exposes them', () => {
+    const payload = parseLeetCodeSubmissionStatusResponse({
+      submissionDetails: {
+        statusCode: 10,
+        runtime: 45,
+        memory: 47032000,
+        totalCorrect: 65,
+        totalTestcases: 65,
+        code: 'SECRET_SUBMITTED_SOURCE_CODE',
+        typedCode: 'SECRET_TYPED_CODE',
+        lastTestcase: '[2,7,11,15]\n9',
+        expectedOutput: '[0,1]',
+        stdOutput: 'SECRET_STDOUT',
+      },
+    });
 
-    for (const unsafe of unsafeRawValues) {
-      const payload = parseLeetCodeSubmissionStatusResponse({
-        state: 'SUCCESS',
-        status_msg: unsafe,
-      });
-      const outcome = normalizeLeetCodeSubmissionStatus({
-        submissionId: '5001',
-        payload,
-        checkedAt: CHECKED_AT,
-      });
-      expect(outcome.status).toBe('unknown');
-      expect(outcome.rawStatus).toBeUndefined();
-    }
+    expect(payload).not.toHaveProperty('code');
+    expect(payload).not.toHaveProperty('typedCode');
+    expect(payload).not.toHaveProperty('lastTestcase');
+    expect(payload).not.toHaveProperty('expectedOutput');
+    expect(payload).not.toHaveProperty('stdOutput');
+
+    const outcome = normalizeLeetCodeSubmissionStatus({
+      submissionId: '5001',
+      payload,
+      checkedAt: CHECKED_AT,
+    });
+    const serialized = JSON.stringify(outcome);
+    expect(serialized).not.toContain('SECRET_SUBMITTED_SOURCE_CODE');
+    expect(serialized).not.toContain('SECRET_TYPED_CODE');
+    expect(serialized).not.toContain('SECRET_STDOUT');
+    expect(serialized).not.toContain('lastTestcase');
+    expect(serialized).not.toContain('expectedOutput');
   });
 
-  it('rejects malformed structures, missing status indicators, and invalid/negative metrics with RemoteSchemaError', () => {
+  it('rejects null submissionDetails, missing required fields, and invalid field types with RemoteSchemaError', () => {
     const malformedPayloads: readonly unknown[] = [
       null,
       undefined,
@@ -281,22 +222,37 @@ describe('leetcode-submission-status-schemas', () => {
       [],
       {},
       { ok: true, secret: SENTINEL_SECRET },
-      { state: '' },
-      { state: 123 },
-      { state: 'SUCCESS', status_msg: 42 },
-      { state: 'SUCCESS', status_code: '10' },
-      { state: 'SUCCESS', status_code: -1 },
-      { state: 'SUCCESS', run_success: 'true' },
-      { state: 'SUCCESS', status_msg: 'Accepted', runtime: -1 },
-      { state: 'SUCCESS', status_msg: 'Accepted', runtime: '14ms' },
-      { state: 'SUCCESS', status_msg: 'Accepted', runtime: Number.POSITIVE_INFINITY },
-      { state: 'SUCCESS', status_msg: 'Accepted', memory: -10 },
-      { state: 'SUCCESS', status_msg: 'Accepted', memory: '16MB' },
-      { state: 'SUCCESS', status_msg: 'Accepted', total_correct: -1 },
-      { state: 'SUCCESS', status_msg: 'Accepted', total_correct: 1.5 },
-      { state: 'SUCCESS', status_msg: 'Accepted', total_correct: '5' },
-      { state: 'SUCCESS', status_msg: 'Accepted', total_testcases: -1 },
-      { state: 'SUCCESS', status_msg: 'Accepted', total_testcases: Number.MAX_SAFE_INTEGER + 1 },
+      { submissionDetails: null },
+      { submissionDetails: {} },
+      {
+        submissionDetails: {
+          runtime: 45,
+          memory: 47032000,
+          totalCorrect: 65,
+          totalTestcases: 65,
+        },
+      },
+      { submissionDetails: { statusCode: null } },
+      { submissionDetails: { statusCode: '10' } },
+      { submissionDetails: { statusCode: -1 } },
+      { submissionDetails: { statusCode: 10.5 } },
+      { submissionDetails: { statusCode: Number.MAX_SAFE_INTEGER + 1 } },
+      { submissionDetails: { statusCode: 10, runtime: -1 } },
+      { submissionDetails: { statusCode: 10, runtime: '45ms' } },
+      { submissionDetails: { statusCode: 10, runtime: Number.POSITIVE_INFINITY } },
+      { submissionDetails: { statusCode: 10, memory: -10 } },
+      { submissionDetails: { statusCode: 10, memory: '47MB' } },
+      { submissionDetails: { statusCode: 10, totalCorrect: -1 } },
+      { submissionDetails: { statusCode: 10, totalCorrect: 1.5 } },
+      { submissionDetails: { statusCode: 10, totalCorrect: '65' } },
+      { submissionDetails: { statusCode: 10, totalTestcases: -1 } },
+      { submissionDetails: { statusCode: 10, totalTestcases: Number.MAX_SAFE_INTEGER + 1 } },
+      { submissionDetails: { statusCode: 10, lang: 'java' } },
+      { submissionDetails: { statusCode: 10, lang: {} } },
+      { submissionDetails: { statusCode: 10, lang: { name: '   ' } } },
+      { submissionDetails: { statusCode: 10, question: { questionId: 1 } } },
+      { submissionDetails: { statusCode: 10, question: { questionId: '   ' } } },
+      { submissionDetails: { statusCode: 10, question: { questionId: '1', titleSlug: '' } } },
     ];
 
     for (const bad of malformedPayloads) {

@@ -10,11 +10,17 @@ import {
   RemoteSubmissionOutcomeUnknownError,
   SessionExpiredError,
 } from '../../src/core/errors.js';
-import type { FetchLike } from '../../src/providers/leetcode/leetcode-graphql-client.js';
 import {
-  buildLeetCodeSubmissionStatusUrl,
+  LEETCODE_GRAPHQL_ENDPOINT,
+  LEETCODE_REFERER,
+  LeetCodeGraphQLClient,
+  type FetchLike,
+} from '../../src/providers/leetcode/leetcode-graphql-client.js';
+import { LEETCODE_SUBMISSION_DETAILS_QUERY } from '../../src/providers/leetcode/leetcode-graphql-queries.js';
+import {
   LeetCodeSubmissionStatusClient,
   MAX_SUBMISSION_STATUS_RESPONSE_BYTES,
+  type LeetCodeSubmissionStatusClientOptions,
   type LeetCodeSubmissionStatusRequest,
 } from '../../src/providers/leetcode/leetcode-submission-status-client.js';
 
@@ -33,6 +39,22 @@ function makeRequest(
   };
 }
 
+function makeVerifiedAcceptedGraphQLResponse(): Record<string, unknown> {
+  return {
+    data: {
+      submissionDetails: {
+        runtime: 45,
+        memory: 47032000,
+        statusCode: 10,
+        totalCorrect: 65,
+        totalTestcases: 65,
+        lang: { name: 'java' },
+        question: { questionId: '1', titleSlug: 'two-sum' },
+      },
+    },
+  };
+}
+
 function assertNoSecretsInError(error: unknown): void {
   const errObj = error as { stack?: string; cause?: unknown };
   expect(String(error)).not.toContain(SENTINEL_SESSION);
@@ -45,7 +67,7 @@ function assertNoSecretsInError(error: unknown): void {
 }
 
 describe('LeetCodeSubmissionStatusClient', () => {
-  it('enforces positive timeout configuration and builds the fixed HTTPS check URL', () => {
+  it('enforces positive timeout configuration', () => {
     expect(() => new LeetCodeSubmissionStatusClient({ timeoutMs: 0 })).toThrow(
       ProviderConfigurationError,
     );
@@ -55,28 +77,14 @@ describe('LeetCodeSubmissionStatusClient', () => {
     expect(() => new LeetCodeSubmissionStatusClient({ timeoutMs: Number.NaN })).toThrow(
       ProviderConfigurationError,
     );
-
-    expect(buildLeetCodeSubmissionStatusUrl('  1482910421 ')).toEqual({
-      submissionId: '1482910421',
-      url: 'https://leetcode.com/submissions/detail/1482910421/check/',
-      referer: 'https://leetcode.com/submissions/detail/1482910421/',
-    });
   });
 
-  it('sends a single GET request with manual redirect, expected headers/cookies, and no body', async () => {
+  it('sends a single GraphQL POST to the fixed endpoint with manual redirect, auth headers, and minimal submissionDetails query', async () => {
     const fetchMock = vi.fn<FetchLike>(async () => {
-      return new Response(
-        JSON.stringify({
-          state: 'SUCCESS',
-          status_code: 10,
-          status_msg: 'Accepted',
-          run_success: true,
-        }),
-        {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        },
-      );
+      return new Response(JSON.stringify(makeVerifiedAcceptedGraphQLResponse()), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
     });
 
     const client = new LeetCodeSubmissionStatusClient({
@@ -86,24 +94,55 @@ describe('LeetCodeSubmissionStatusClient', () => {
 
     const result = await client.check(makeRequest({ submissionId: '  123456 ' }));
     expect(result.submissionId).toBe('123456');
-    expect(result.payload.status_msg).toBe('Accepted');
+    expect(result.payload).toEqual({
+      runtime: 45,
+      memory: 47032000,
+      statusCode: 10,
+      totalCorrect: 65,
+      totalTestcases: 65,
+      lang: { name: 'java' },
+      question: { questionId: '1', titleSlug: 'two-sum' },
+    });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe('https://leetcode.com/submissions/detail/123456/check/');
-    expect(init?.method).toBe('GET');
+    expect(url).toBe(LEETCODE_GRAPHQL_ENDPOINT);
+    expect(init?.method).toBe('POST');
     expect(init?.redirect).toBe('manual');
-    expect(init?.body).toBeUndefined();
 
     const headers = init?.headers as Record<string, string>;
+    expect(headers['Content-Type']).toBe('application/json');
     expect(headers['Accept']).toBe('application/json');
-    expect(headers['Origin']).toBe('https://leetcode.com');
-    expect(headers['Referer']).toBe('https://leetcode.com/submissions/detail/123456/');
+    expect(headers['Referer']).toBe(LEETCODE_REFERER);
     expect(headers['User-Agent']).toBe('LeetX-Status-Test/1.0');
     expect(headers['Cookie']).toBe(
       `LEETCODE_SESSION=${SENTINEL_SESSION}; csrftoken=${SENTINEL_CSRF}`,
     );
     expect(headers['x-csrftoken']).toBe(SENTINEL_CSRF);
+
+    const parsedBody = JSON.parse(String(init?.body)) as {
+      query: string;
+      variables: Record<string, unknown>;
+    };
+    expect(parsedBody).toEqual({
+      query: LEETCODE_SUBMISSION_DETAILS_QUERY,
+      variables: { submissionId: '123456' },
+    });
+
+    // Ensure submitted code and other private fields are never requested.
+    for (const forbiddenField of [
+      'code',
+      'typedCode',
+      'lastTestcase',
+      'expectedOutput',
+      'codeOutput',
+      'stdOutput',
+      'compileError',
+      'runtimeError',
+      'fullCompileError',
+    ]) {
+      expect(parsedBody.query).not.toMatch(new RegExp(`\\b${forbiddenField}\\b`));
+    }
   });
 
   it('validates submissionId and credential token format before calling fetch', async () => {
@@ -259,13 +298,13 @@ describe('LeetCodeSubmissionStatusClient', () => {
     assertNoSecretsInError(ordinary403Err);
   });
 
-  it('does not misclassify valid 2xx JSON responses containing Cloudflare challenge phrases in output fields', async () => {
+  it('does not misclassify valid 2xx GraphQL JSON responses containing Cloudflare challenge phrases', async () => {
     const challengePhrases = [
-      'just a moment',
+      'just-a-moment',
       'cf-browser-verification',
       'challenge-platform',
-      'attention required! | cloudflare',
-      'enable javascript and cookies to continue',
+      'attention-required-cloudflare',
+      'enable-javascript-and-cookies',
       '_cf_chl_opt',
     ];
 
@@ -273,12 +312,16 @@ describe('LeetCodeSubmissionStatusClient', () => {
       const fetchMock = vi.fn<FetchLike>(async () => {
         return new Response(
           JSON.stringify({
-            state: 'SUCCESS',
-            status_code: 11,
-            status_msg: 'Wrong Answer',
-            run_success: true,
-            code_output: phrase,
-            std_output: `program output: ${phrase}`,
+            data: {
+              submissionDetails: {
+                statusCode: 11,
+                runtime: 12,
+                memory: 15000000,
+                totalCorrect: 1,
+                totalTestcases: 10,
+                question: { questionId: '1', titleSlug: phrase },
+              },
+            },
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
@@ -287,7 +330,7 @@ describe('LeetCodeSubmissionStatusClient', () => {
       const res = await new LeetCodeSubmissionStatusClient({ fetch: fetchMock }).check(
         makeRequest(),
       );
-      expect(res.payload.status_msg, phrase).toBe('Wrong Answer');
+      expect(res.payload.statusCode, phrase).toBe(11);
       expect(fetchMock, phrase).toHaveBeenCalledTimes(1);
     }
   });
@@ -400,7 +443,7 @@ describe('LeetCodeSubmissionStatusClient', () => {
       expect(cancelCalls).toBe(1);
       expect(bodyTimeoutErr).toBeInstanceOf(RemoteProviderUnavailableError);
       expect(bodyTimeoutErr).not.toBeInstanceOf(RemoteSubmissionOutcomeUnknownError);
-      expect((bodyTimeoutErr as RemoteProviderUnavailableError).message).toContain('Timed out');
+      expect((bodyTimeoutErr as RemoteProviderUnavailableError).message).toContain('timed out');
       assertNoSecretsInError(bodyTimeoutErr);
     } finally {
       for (const controller of controllers) {
@@ -413,20 +456,53 @@ describe('LeetCodeSubmissionStatusClient', () => {
     }
   });
 
-  it('classifies malformed JSON, non-JSON content types, and invalid payloads as RemoteSchemaError', async () => {
+  it('classifies GraphQL errors, null submissionDetails, malformed JSON, non-JSON content types, and invalid payloads as RemoteSchemaError', async () => {
     const badResponses = [
       new Response(`{broken ${SENTINEL_SESSION}`, {
         status: 200,
         headers: { 'content-type': 'application/json' },
       }),
-      new Response('{"state":"PENDING"}', {
+      new Response(JSON.stringify(makeVerifiedAcceptedGraphQLResponse()), {
         status: 200,
         headers: { 'content-type': 'application/xml' },
       }),
-      new Response(JSON.stringify({ ok: true, token: SENTINEL_CSRF }), {
+      new Response(
+        JSON.stringify({
+          errors: [{ message: `Submission lookup failed ${SENTINEL_SESSION}` }],
+          data: { submissionDetails: null },
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+      new Response(
+        JSON.stringify({
+          data: { submissionDetails: null },
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
+      new Response(JSON.stringify({ data: {}, token: SENTINEL_CSRF }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       }),
+      new Response(
+        JSON.stringify({
+          data: {
+            submissionDetails: {
+              runtime: 45,
+              memory: 47032000,
+            },
+          },
+        }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      ),
     ];
 
     for (const res of badResponses) {
@@ -442,8 +518,8 @@ describe('LeetCodeSubmissionStatusClient', () => {
 
   it('accepts responses just below MAX_SUBMISSION_STATUS_RESPONSE_BYTES and cancels/rejects oversized responses with RemoteSchemaError', async () => {
     // 1. Just below the 1 MiB byte limit -> accepted
-    const prefix = '{"state":"PENDING","pad":"';
-    const suffix = '"}';
+    const prefix = '{"data":{"submissionDetails":{"statusCode":10,"pad":"';
+    const suffix = '"}}}';
     const padBytes = MAX_SUBMISSION_STATUS_RESPONSE_BYTES - prefix.length - suffix.length - 1;
     const nearLimitPayload = `${prefix}${'a'.repeat(padBytes)}${suffix}`;
     expect(Buffer.byteLength(nearLimitPayload, 'utf8')).toBe(
@@ -458,14 +534,16 @@ describe('LeetCodeSubmissionStatusClient', () => {
         }),
     });
     const okResult = await okClient.check(makeRequest());
-    expect(okResult.payload.state).toBe('PENDING');
+    expect(okResult.payload.statusCode).toBe(10);
 
     // 2. Streamed response exceeding 1 MiB -> cancels stream, releases lock, throws RemoteSchemaError
     let cancelCalls = 0;
     let streamRef: ReadableStream<Uint8Array> | undefined;
     const overLimitChunk = new Uint8Array(MAX_SUBMISSION_STATUS_RESPONSE_BYTES / 2 + 1).fill(0x61);
     const marker = `OVERSIZED_BODY_MARKER_${SENTINEL_SESSION}`;
-    const firstChunk = new TextEncoder().encode(`{"state":"PENDING","secret":"${marker}","a":"`);
+    const firstChunk = new TextEncoder().encode(
+      `{"data":{"submissionDetails":{"statusCode":10,"secret":"${marker}","a":"`,
+    );
 
     const oversizedFetch = vi.fn<FetchLike>(async () => {
       const pendingChunks = [firstChunk, overLimitChunk, overLimitChunk];
@@ -549,5 +627,187 @@ describe('LeetCodeSubmissionStatusClient', () => {
     expect(textSpy).not.toHaveBeenCalled();
     expect(nullBodyErr).toBeInstanceOf(RemoteSchemaError);
     assertNoSecretsInError(nullBodyErr);
+  });
+
+  it('ignores any runtime-injected client option and always enforces MAX_SUBMISSION_STATUS_RESPONSE_BYTES', async () => {
+    let cancelCalls = 0;
+    const overLimitChunk = new Uint8Array(MAX_SUBMISSION_STATUS_RESPONSE_BYTES + 64).fill(0x61);
+    const oversizedFetch = vi.fn<FetchLike>(async () => {
+      const pending = [overLimitChunk, overLimitChunk];
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const next = pending.shift();
+          if (next) {
+            controller.enqueue(next);
+          }
+        },
+        cancel() {
+          cancelCalls += 1;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const unconfiguredClient = new LeetCodeGraphQLClient({ fetch: oversizedFetch });
+    const statusClient = new LeetCodeSubmissionStatusClient({
+      client: unconfiguredClient,
+      fetch: oversizedFetch,
+    } as unknown as LeetCodeSubmissionStatusClientOptions);
+
+    const err = await statusClient.check(makeRequest()).catch((e: unknown) => e);
+    expect(oversizedFetch).toHaveBeenCalledTimes(1);
+    expect(cancelCalls).toBe(1);
+    expect(err).toBeInstanceOf(RemoteSchemaError);
+    assertNoSecretsInError(err);
+  });
+
+  it('retains specific classification for oversized cf-mitigated challenges and oversized HTTP 429 responses without weakening size limits', async () => {
+    // 1. Oversized response with cf-mitigated: challenge cancels body without reading and throws RemoteChallengeError
+    let cfReaderCalled = false;
+    let cfCancelCalls = 0;
+    const cfChallengeResponse = {
+      type: 'basic',
+      status: 403,
+      headers: new Headers({
+        'content-type': 'text/html',
+        'cf-mitigated': 'challenge',
+      }),
+      body: {
+        locked: false,
+        cancel: async () => {
+          cfCancelCalls += 1;
+        },
+        getReader: () => {
+          cfReaderCalled = true;
+          throw new Error('Should not read cf-mitigated challenge body');
+        },
+      },
+    } as unknown as Response;
+
+    const cfErr = await new LeetCodeSubmissionStatusClient({
+      fetch: async () => cfChallengeResponse,
+    })
+      .check(makeRequest())
+      .catch((e: unknown) => e);
+
+    expect(cfReaderCalled).toBe(false);
+    expect(cfCancelCalls).toBe(1);
+    expect(cfErr).toBeInstanceOf(RemoteChallengeError);
+    assertNoSecretsInError(cfErr);
+
+    // 2. Oversized HTTP 429 cancels stream at 1 MiB and still classifies as RemoteRateLimitError
+    let rateCancelCalls = 0;
+    let rateStreamRef: ReadableStream<Uint8Array> | undefined;
+    const overChunk = new Uint8Array(MAX_SUBMISSION_STATUS_RESPONSE_BYTES / 2 + 1).fill(0x78);
+    const rateErr = await new LeetCodeSubmissionStatusClient({
+      fetch: async () => {
+        const pending = [overChunk, overChunk, overChunk];
+        rateStreamRef = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const next = pending.shift();
+            if (next) {
+              controller.enqueue(next);
+            }
+          },
+          cancel() {
+            rateCancelCalls += 1;
+          },
+        });
+        return new Response(rateStreamRef, {
+          status: 429,
+          headers: { 'content-type': 'text/plain' },
+        });
+      },
+    })
+      .check(makeRequest())
+      .catch((e: unknown) => e);
+
+    expect(rateCancelCalls).toBe(1);
+    expect(rateStreamRef?.locked).toBe(false);
+    expect(rateErr).toBeInstanceOf(RemoteRateLimitError);
+    expect((rateErr as RemoteRateLimitError).httpStatus).toBe(429);
+    assertNoSecretsInError(rateErr);
+  });
+
+  it('classifies HTTP 200 GraphQL responses with conclusive authentication errors as SessionExpiredError and ordinary/vague errors as RemoteSchemaError', async () => {
+    const conclusiveGraphQLAuthErrors = [
+      {
+        errors: [{ message: `Authentication credentials were not provided. ${SENTINEL_SESSION}` }],
+        data: { submissionDetails: null },
+      },
+      {
+        errors: [{ message: 'User is not authenticated' }],
+        data: null,
+      },
+      {
+        errors: [{ message: 'Your session has expired. Please sign in again.' }],
+      },
+      {
+        errors: [{ message: 'Please log in to view this submission.' }],
+        data: { submissionDetails: null },
+      },
+    ];
+
+    for (const payload of conclusiveGraphQLAuthErrors) {
+      const fetchMock = vi.fn<FetchLike>(async () => {
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+
+      const err = await new LeetCodeSubmissionStatusClient({ fetch: fetchMock })
+        .check(makeRequest())
+        .catch((e: unknown) => e);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(err).toBeInstanceOf(SessionExpiredError);
+      assertNoSecretsInError(err);
+    }
+
+    const nonSessionGraphQLErrors = [
+      {
+        errors: [{ message: `Internal resolver failure ${SENTINEL_SESSION}` }],
+        data: { submissionDetails: null },
+      },
+      {
+        errors: [{ message: 'Unauthorized' }],
+        data: { submissionDetails: null },
+      },
+      {
+        errors: [{ message: 'Login service temporarily unavailable' }],
+        data: null,
+      },
+      {
+        errors: [{ message: 'Submission does not exist' }],
+        data: { submissionDetails: null },
+      },
+      {
+        // Contradictory non-null submissionDetails alongside auth text stays conservative
+        errors: [{ message: 'Authentication credentials were not provided.' }],
+        data: { submissionDetails: { statusCode: 10 } },
+      },
+    ];
+
+    for (const payload of nonSessionGraphQLErrors) {
+      const fetchMock = vi.fn<FetchLike>(async () => {
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+
+      const err = await new LeetCodeSubmissionStatusClient({ fetch: fetchMock })
+        .check(makeRequest())
+        .catch((e: unknown) => e);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(err).toBeInstanceOf(RemoteSchemaError);
+      expect(err).not.toBeInstanceOf(SessionExpiredError);
+      assertNoSecretsInError(err);
+    }
   });
 });

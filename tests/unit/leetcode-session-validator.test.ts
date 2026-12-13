@@ -287,4 +287,96 @@ describe('LeetCodeSessionValidator', () => {
     // Also verify AuthValidationError extends LeetxError
     expect(new AuthValidationError()).toBeInstanceOf(LeetxError);
   });
+
+  it('classifies conclusive GraphQL authentication rejection as unauthenticated and keeps ordinary or contradictory GraphQL errors unverified without leaking secrets', async () => {
+    const conclusivePayloads: Array<Record<string, unknown>> = [
+      {
+        errors: [{ message: `Authentication credentials were not provided. ${SENTINEL_SESSION}` }],
+        data: null,
+      },
+      {
+        errors: [{ message: `User is not authenticated (${SENTINEL_CSRF})` }],
+        data: { userStatus: null },
+      },
+      {
+        errors: [{ message: 'Your session has expired. Please sign in.' }],
+      },
+    ];
+
+    for (const body of conclusivePayloads) {
+      const validator = new LeetCodeSessionValidator({
+        fetch: async () =>
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        now: () => new Date('2026-12-13T18:40:00.000Z'),
+      });
+      const result = await validator.validate(makeCreds());
+      expect(result).toEqual({
+        state: 'unauthenticated',
+        authenticated: false,
+        checkedAt: '2026-12-13T18:40:00.000Z',
+        reason: 'LeetCode reports the session is signed out.',
+      });
+      expect(JSON.stringify(result)).not.toContain(SENTINEL_SESSION);
+      expect(JSON.stringify(result)).not.toContain(SENTINEL_CSRF);
+    }
+
+    const nonConclusiveOrContradictoryPayloads: Array<{
+      readonly label: string;
+      readonly body: Record<string, unknown>;
+    }> = [
+      {
+        label: 'ordinary GraphQL error',
+        body: {
+          errors: [{ message: `Upstream resolver timeout near ${SENTINEL_SESSION}` }],
+          data: null,
+        },
+      },
+      {
+        label: 'vague unauthorized message without conclusive context',
+        body: {
+          errors: [{ message: `Unauthorized ${SENTINEL_CSRF}` }],
+          data: null,
+        },
+      },
+      {
+        label: 'vague login message without conclusive context',
+        body: {
+          errors: [{ message: 'Login service unavailable' }],
+          data: null,
+        },
+      },
+      {
+        label: 'contradictory signed-in userStatus alongside auth error message',
+        body: {
+          errors: [{ message: `Authentication credentials were not provided. ${SENTINEL_SESSION}` }],
+          data: { userStatus: { isSignedIn: true, username: 'alice' } },
+        },
+      },
+    ];
+
+    for (const scenario of nonConclusiveOrContradictoryPayloads) {
+      const validator = new LeetCodeSessionValidator({
+        fetch: async () =>
+          new Response(JSON.stringify(scenario.body), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        now: () => new Date('2026-12-13T18:40:00.000Z'),
+      });
+      const result = await validator.validate(makeCreds());
+      expect(result, scenario.label).toEqual({
+        state: 'unverified',
+        authenticated: false,
+        checkedAt: '2026-12-13T18:40:00.000Z',
+        reason: 'LeetCode GraphQL returned errors.',
+      });
+      expect(result.state, scenario.label).not.toBe('unauthenticated');
+      expect(JSON.stringify(result), scenario.label).not.toContain(SENTINEL_SESSION);
+      expect(JSON.stringify(result), scenario.label).not.toContain(SENTINEL_CSRF);
+      expect(result.reason ?? '', scenario.label).not.toContain('Upstream resolver timeout');
+    }
+  });
 });

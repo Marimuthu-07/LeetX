@@ -4,92 +4,74 @@ import type { RemoteSubmissionStatus, SubmissionOutcome } from '../provider.inte
 
 const SAFE_RAW_STATUS_REGEX = /^[A-Za-z0-9 _.:/+-]{1,64}$/;
 
-export const LeetCodeSubmissionStatusSchema = z
-  .object({
-    state: z.string().nullable().optional(),
-    status_code: z
-      .number()
-      .int()
-      .nonnegative()
-      .refine((value) => Number.isSafeInteger(value), {
-        message: 'status_code must be a safe non-negative integer.',
-      })
-      .nullable()
-      .optional(),
-    status_msg: z.string().nullable().optional(),
-    run_success: z.boolean().nullable().optional(),
-    total_correct: z
-      .number()
-      .int()
-      .nonnegative()
-      .refine((value) => Number.isSafeInteger(value), {
-        message: 'total_correct must be a safe non-negative integer.',
-      })
-      .nullable()
-      .optional(),
-    total_testcases: z
-      .number()
-      .int()
-      .nonnegative()
-      .refine((value) => Number.isSafeInteger(value), {
-        message: 'total_testcases must be a safe non-negative integer.',
-      })
-      .nullable()
-      .optional(),
-    runtime: z
-      .number()
-      .finite()
-      .nonnegative()
-      .refine((value) => value <= Number.MAX_SAFE_INTEGER, {
-        message: 'runtime must not exceed safe integer bounds.',
-      })
-      .nullable()
-      .optional(),
-    memory: z
-      .number()
-      .finite()
-      .nonnegative()
-      .refine((value) => value <= Number.MAX_SAFE_INTEGER, {
-        message: 'memory must not exceed safe integer bounds.',
-      })
-      .nullable()
-      .optional(),
-  })
-  .passthrough()
-  .refine(
-    (data) =>
-      (typeof data.state === 'string' && data.state.trim().length > 0) ||
-      (typeof data.status_msg === 'string' && data.status_msg.trim().length > 0) ||
-      typeof data.status_code === 'number',
-    {
-      message: 'Status response must include at least one status indicator.',
-    },
-  );
+export const LeetCodeSubmissionLangSchema = z.object({
+  name: z.string().trim().min(1),
+});
 
-export type LeetCodeSubmissionStatusPayload = z.infer<typeof LeetCodeSubmissionStatusSchema>;
+export const LeetCodeSubmissionQuestionSchema = z.object({
+  questionId: z.string().trim().min(1),
+  titleSlug: z.string().trim().min(1).nullable().optional(),
+});
 
-const NON_TERMINAL_STATE_BY_STATUS_MSG: Readonly<Record<string, 'pending' | 'processing'>> = {
-  pending: 'pending',
-  started: 'processing',
-  running: 'processing',
-};
+export const LeetCodeSubmissionDetailsNodeSchema = z.object({
+  statusCode: z
+    .number()
+    .int()
+    .nonnegative()
+    .refine((value) => Number.isSafeInteger(value), {
+      message: 'statusCode must be a safe non-negative integer.',
+    }),
+  runtime: z
+    .number()
+    .finite()
+    .nonnegative()
+    .refine((value) => value <= Number.MAX_SAFE_INTEGER, {
+      message: 'runtime must not exceed safe integer bounds.',
+    })
+    .nullable()
+    .optional(),
+  memory: z
+    .number()
+    .finite()
+    .nonnegative()
+    .refine((value) => value <= Number.MAX_SAFE_INTEGER, {
+      message: 'memory must not exceed safe integer bounds.',
+    })
+    .nullable()
+    .optional(),
+  totalCorrect: z
+    .number()
+    .int()
+    .nonnegative()
+    .refine((value) => Number.isSafeInteger(value), {
+      message: 'totalCorrect must be a safe non-negative integer.',
+    })
+    .nullable()
+    .optional(),
+  totalTestcases: z
+    .number()
+    .int()
+    .nonnegative()
+    .refine((value) => Number.isSafeInteger(value), {
+      message: 'totalTestcases must be a safe non-negative integer.',
+    })
+    .nullable()
+    .optional(),
+  lang: LeetCodeSubmissionLangSchema.nullable().optional(),
+  question: LeetCodeSubmissionQuestionSchema.nullable().optional(),
+});
 
-const VERDICT_BY_STATUS_MSG: Readonly<Record<string, RemoteSubmissionStatus>> = {
-  accepted: 'accepted',
-  'wrong answer': 'wrong_answer',
-  'time limit exceeded': 'time_limit_exceeded',
-  'memory limit exceeded': 'memory_limit_exceeded',
-  'runtime error': 'runtime_error',
-  'compile error': 'compile_error',
-  'internal error': 'internal_error',
-};
+export const LeetCodeSubmissionStatusSchema = z.object({
+  submissionDetails: LeetCodeSubmissionDetailsNodeSchema.nullable(),
+});
 
-// Corroborated undocumented LeetCode `/submissions/detail/{id}/check/` numeric status codes
-// (not a stable official contract).
-// - Code 13 (Output Limit Exceeded, unsupported by RemoteSubmissionStatus) is treated as
-//   contradictory evidence and always normalizes to `unknown` even if paired with another `status_msg`.
-// - Code 16 is left unmapped: it normalizes to `unknown` when alone, while an explicit
-//   recognized `status_msg` (such as `Internal Error`) can still determine the verdict.
+export type LeetCodeSubmissionStatusPayload = z.infer<typeof LeetCodeSubmissionDetailsNodeSchema>;
+
+// LeetCode GraphQL `submissionDetails.statusCode` numeric verdict mappings.
+// Note: only statusCode 10 (Accepted) has been verified against live GraphQL responses so far;
+// the remaining mappings are preserved from corroborated LeetCode status code tables.
+// Code 13 (Output Limit Exceeded, unsupported by RemoteSubmissionStatus) and code 16
+// are intentionally unmapped and normalize to `unknown`.
 const VERDICT_BY_STATUS_CODE: Readonly<Record<number, RemoteSubmissionStatus>> = {
   10: 'accepted',
   11: 'wrong_answer',
@@ -122,8 +104,9 @@ function formatSafeZodIssueLocation(error: z.ZodError): string {
 }
 
 /**
- * Validates an untrusted LeetCode `/submissions/detail/{id}/check/` JSON response.
- * Throws `RemoteSchemaError` without exposing raw response values.
+ * Validates an untrusted LeetCode GraphQL `submissionDetails` `data` object.
+ * Rejects `data.submissionDetails === null` and invalid/missing required fields with
+ * `RemoteSchemaError` without exposing raw response values.
  */
 export function parseLeetCodeSubmissionStatusResponse(
   data: unknown,
@@ -136,7 +119,13 @@ export function parseLeetCodeSubmissionStatusResponse(
       `LeetCode submission status response failed schema validation at "${location}".`,
     );
   }
-  return result.data;
+  if (result.data.submissionDetails === null) {
+    throw new RemoteSchemaError(
+      'leetcode',
+      'LeetCode returned null submissionDetails for the requested submission.',
+    );
+  }
+  return result.data.submissionDetails;
 }
 
 function sanitizeRawStatus(raw: string | null | undefined): string | undefined {
@@ -154,103 +143,34 @@ function resolveStatusFromPayload(payload: LeetCodeSubmissionStatusPayload): {
   readonly status: RemoteSubmissionStatus;
   readonly rawStatus: string | undefined;
 } {
-  const stateRaw = typeof payload.state === 'string' ? payload.state.trim() : undefined;
-  const stateUpper = stateRaw ? stateRaw.toUpperCase() : undefined;
-  const msgRaw = typeof payload.status_msg === 'string' ? payload.status_msg.trim() : undefined;
-  const msgLower = msgRaw ? msgRaw.toLowerCase() : undefined;
-  const code = typeof payload.status_code === 'number' ? payload.status_code : undefined;
+  const code = payload.statusCode;
+  const safeRawStatus = sanitizeRawStatus(String(code));
+  const codeVerdict = VERDICT_BY_STATUS_CODE[code];
 
-  const msgVerdict = msgLower !== undefined ? VERDICT_BY_STATUS_MSG[msgLower] : undefined;
-  const msgNonTerminalStatus =
-    msgLower !== undefined ? NON_TERMINAL_STATE_BY_STATUS_MSG[msgLower] : undefined;
-  const codeVerdict = code !== undefined ? VERDICT_BY_STATUS_CODE[code] : undefined;
-
-  const hasStatusMsg = msgRaw !== undefined && msgRaw.length > 0;
-
-  const safeRawStatus =
-    hasStatusMsg
-      ? sanitizeRawStatus(msgRaw)
-      : stateRaw !== undefined && stateRaw.length > 0
-        ? sanitizeRawStatus(stateRaw)
-        : code !== undefined
-          ? String(code)
-          : undefined;
-
-  // Non-terminal states (`PENDING`, `STARTED`, `RUNNING`) agree only with absent `status_msg`
-  // or a matching non-terminal `status_msg`, and never with terminal verdict fields.
-  if (stateUpper === 'PENDING' || stateUpper === 'STARTED' || stateUpper === 'RUNNING') {
-    const expectedNonTerminalStatus = stateUpper === 'PENDING' ? 'pending' : 'processing';
-    if (code !== undefined || (payload.run_success !== undefined && payload.run_success !== null)) {
-      return { status: 'unknown', rawStatus: safeRawStatus };
-    }
-    if (hasStatusMsg) {
-      if (msgNonTerminalStatus === expectedNonTerminalStatus) {
-        return {
-          status: expectedNonTerminalStatus,
-          rawStatus: safeRawStatus,
-        };
-      }
-      return { status: 'unknown', rawStatus: safeRawStatus };
-    }
-    return {
-      status: expectedNonTerminalStatus,
-      rawStatus: safeRawStatus,
-    };
-  }
-
-  // `FAILURE` state with no recognized verdict is inconclusive/unknown; if paired with an
-  // `accepted` verdict it is contradictory.
-  if (stateUpper === 'FAILURE' && (msgVerdict === 'accepted' || codeVerdict === 'accepted')) {
+  if (codeVerdict === undefined) {
+    // Do not infer Accepted from runtime, memory, or testcase counts alone.
     return { status: 'unknown', rawStatus: safeRawStatus };
   }
 
-  // If both status_msg and status_code are present:
-  // - If status_msg is unrecognized (including non-terminal text on a non-pending state) -> unknown
-  // - If both map to verdicts and disagree -> contradictory -> unknown
-  if (hasStatusMsg && msgVerdict === undefined) {
-    return { status: 'unknown', rawStatus: safeRawStatus };
-  }
-
-  if (code === 13) {
-    return { status: 'unknown', rawStatus: safeRawStatus };
-  }
-
-  if (code !== undefined && codeVerdict === undefined && msgVerdict === undefined) {
-    return { status: 'unknown', rawStatus: safeRawStatus };
-  }
-
-  if (msgVerdict !== undefined && codeVerdict !== undefined && msgVerdict !== codeVerdict) {
-    return { status: 'unknown', rawStatus: safeRawStatus };
-  }
-
-  const terminalVerdict = msgVerdict ?? codeVerdict;
-  if (terminalVerdict === undefined) {
-    // Do not infer acceptance from generic completed/SUCCESS state or run_success alone.
-    return { status: 'unknown', rawStatus: safeRawStatus };
-  }
-
-  if (terminalVerdict === 'accepted') {
-    if (payload.run_success === false) {
-      return { status: 'unknown', rawStatus: safeRawStatus };
-    }
+  if (codeVerdict === 'accepted') {
     if (
-      typeof payload.total_correct === 'number' &&
-      typeof payload.total_testcases === 'number' &&
-      (payload.total_testcases <= 0 || payload.total_correct !== payload.total_testcases)
+      typeof payload.totalCorrect === 'number' &&
+      typeof payload.totalTestcases === 'number' &&
+      (payload.totalTestcases <= 0 || payload.totalCorrect !== payload.totalTestcases)
     ) {
       return { status: 'unknown', rawStatus: safeRawStatus };
     }
   }
 
   return {
-    status: terminalVerdict,
+    status: codeVerdict,
     rawStatus: safeRawStatus,
   };
 }
 
 /**
- * Normalizes a validated LeetCode submission status payload into a provider-neutral
- * `SubmissionOutcome`.
+ * Normalizes a validated LeetCode GraphQL `submissionDetails` payload into a
+ * provider-neutral `SubmissionOutcome`.
  */
 export function normalizeLeetCodeSubmissionStatus(options: {
   readonly submissionId: string;
@@ -264,15 +184,21 @@ export function normalizeLeetCodeSubmissionStatus(options: {
     typeof payload.runtime === 'number' && Number.isFinite(payload.runtime) && payload.runtime >= 0
       ? payload.runtime
       : undefined;
-  // Omit `memoryKb` because the unit of numeric `payload.memory` (bytes vs kilobytes) in
-  // LeetCode `/submissions/detail/{id}/check/` is not verified against live captures here.
+
+  // LeetCode GraphQL `submissionDetails.memory` reports memory usage in bytes (decimal units,
+  // e.g. 47032000 bytes displayed as 47 MB in LeetCode's UI). Convert bytes to decimal KB (1 KB = 1000 bytes).
+  const memoryKb =
+    typeof payload.memory === 'number' && Number.isFinite(payload.memory) && payload.memory >= 0
+      ? Math.round(payload.memory / 1000)
+      : undefined;
+
   const passedTestcases =
-    typeof payload.total_correct === 'number' && Number.isSafeInteger(payload.total_correct)
-      ? payload.total_correct
+    typeof payload.totalCorrect === 'number' && Number.isSafeInteger(payload.totalCorrect)
+      ? payload.totalCorrect
       : undefined;
   const totalTestcases =
-    typeof payload.total_testcases === 'number' && Number.isSafeInteger(payload.total_testcases)
-      ? payload.total_testcases
+    typeof payload.totalTestcases === 'number' && Number.isSafeInteger(payload.totalTestcases)
+      ? payload.totalTestcases
       : undefined;
 
   return {
@@ -280,6 +206,7 @@ export function normalizeLeetCodeSubmissionStatus(options: {
     status,
     checkedAt,
     ...(runtimeMs !== undefined ? { runtimeMs } : {}),
+    ...(memoryKb !== undefined ? { memoryKb } : {}),
     ...(passedTestcases !== undefined ? { passedTestcases } : {}),
     ...(totalTestcases !== undefined ? { totalTestcases } : {}),
     detail: DETAIL_BY_STATUS[status],

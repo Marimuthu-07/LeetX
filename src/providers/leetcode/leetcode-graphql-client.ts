@@ -8,12 +8,28 @@ import {
   RemoteProviderUnavailableError,
   RemoteSchemaError,
 } from '../../core/errors.js';
+import { isCloudflareChallengeResponse } from './leetcode-cloudflare.js';
 
 export const LEETCODE_GRAPHQL_ENDPOINT = 'https://leetcode.com/graphql/';
 export const LEETCODE_REFERER = 'https://leetcode.com/';
 export const DEFAULT_GRAPHQL_TIMEOUT_MS = 10_000;
 export const DEFAULT_LEETCODE_USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export const SESSION_REJECTION_PATTERNS: readonly RegExp[] = [
+  /authentication credentials were not provided/i,
+  /\bnot authenticated\b/i,
+  /\bunauthenticated\b/i,
+  /session\s+(?:has\s+)?expired/i,
+  /\blogin required\b/i,
+  /\bplease\s+(?:sign|log)\s+in\b/i,
+  /\bsigned out\b/i,
+];
+
+export function matchesSessionRejectionPattern(value: string): boolean {
+  const normalized = value.trim();
+  return SESSION_REJECTION_PATTERNS.some((pattern) => pattern.test(normalized));
+}
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -22,6 +38,14 @@ export interface LeetCodeGraphQLClientOptions {
   readonly fetch?: FetchLike | undefined;
   readonly timeoutMs?: number | undefined;
   readonly userAgent?: string | undefined;
+  readonly maxResponseBytes?: number | undefined;
+}
+
+class ResponseSizeLimitError extends Error {
+  constructor() {
+    super('LeetCode GraphQL response exceeded the maximum allowed size.');
+    this.name = 'ResponseSizeLimitError';
+  }
 }
 
 export interface LeetCodeGraphQLRequest {
@@ -42,7 +66,7 @@ export type LeetCodeGraphQLRawResult =
   | { readonly kind: 'rate_limited'; readonly status: 429; readonly reason: string }
   | { readonly kind: 'server_error'; readonly status: number; readonly reason: string }
   | { readonly kind: 'html_challenge'; readonly status: number; readonly reason: string }
-  | { readonly kind: 'redirect'; readonly status: number; readonly reason: string }
+  | { readonly kind: 'redirect'; readonly status?: number | undefined; readonly reason: string }
   | {
       readonly kind: 'http_error';
       readonly status: number;
@@ -51,8 +75,14 @@ export type LeetCodeGraphQLRawResult =
     }
   | { readonly kind: 'non_json_content_type'; readonly status: number; readonly reason: string }
   | { readonly kind: 'malformed_json'; readonly status: number; readonly reason: string }
-  | { readonly kind: 'graphql_errors'; readonly status: number; readonly reason: string }
-  | { readonly kind: 'invalid_payload'; readonly status: number; readonly reason: string };
+  | {
+      readonly kind: 'graphql_errors';
+      readonly status: number;
+      readonly reason: string;
+      readonly hasSessionRejectionEvidence?: boolean | undefined;
+    }
+  | { readonly kind: 'invalid_payload'; readonly status: number; readonly reason: string }
+  | { readonly kind: 'response_too_large'; readonly status: number; readonly reason: string };
 
 function validateHttpsEndpoint(rawEndpoint: string): string {
   let parsed: URL;
@@ -106,7 +136,11 @@ function validateHttpsEndpoint(rawEndpoint: string): string {
   return LEETCODE_GRAPHQL_ENDPOINT;
 }
 
-async function readResponseText(response: Response, signal: AbortSignal): Promise<string> {
+async function readResponseText(
+  response: Response,
+  signal: AbortSignal,
+  maxBytes?: number,
+): Promise<string> {
   if (signal.aborted) {
     if (response.body && !response.body.locked) {
       void response.body.cancel().catch(() => {});
@@ -115,6 +149,9 @@ async function readResponseText(response: Response, signal: AbortSignal): Promis
   }
 
   if (response.body === null || response.body === undefined) {
+    if (maxBytes !== undefined) {
+      return '';
+    }
     return await new Promise<string>((resolve, reject) => {
       const cleanup = () => {
         signal.removeEventListener('abort', onAbort);
@@ -148,6 +185,7 @@ async function readResponseText(response: Response, signal: AbortSignal): Promis
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   const chunks: string[] = [];
+  let totalBytes = 0;
 
   let rejectOnAbort: ((error: Error) => void) | undefined;
   const abortPromise = new Promise<never>((_resolve, reject) => {
@@ -165,6 +203,7 @@ async function readResponseText(response: Response, signal: AbortSignal): Promis
   try {
     while (true) {
       if (signal.aborted) {
+        void reader.cancel().catch(() => {});
         throw new DOMException('The operation was aborted.', 'AbortError');
       }
 
@@ -173,12 +212,20 @@ async function readResponseText(response: Response, signal: AbortSignal): Promis
 
       const { done, value } = await Promise.race([readPromise, abortPromise]);
       if (signal.aborted) {
+        void reader.cancel().catch(() => {});
         throw new DOMException('The operation was aborted.', 'AbortError');
       }
       if (done) {
         break;
       }
       if (value !== undefined) {
+        if (maxBytes !== undefined) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            void reader.cancel().catch(() => {});
+            throw new ResponseSizeLimitError();
+          }
+        }
         chunks.push(decoder.decode(value, { stream: true }));
       }
     }
@@ -199,26 +246,26 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function looksLikeHtmlChallenge(contentType: string, bodyText: string): boolean {
-  const lowerType = contentType.toLowerCase();
-  if (lowerType.includes('text/html') || lowerType.includes('application/xhtml+xml')) {
-    return true;
+function hasConclusiveGraphQLSessionRejection(
+  parsed: Record<string, unknown>,
+  errors: readonly unknown[],
+): boolean {
+  const data = parsed['data'];
+  if (isPlainRecord(data)) {
+    if (isPlainRecord(data['submissionDetails'])) {
+      return false;
+    }
+    const userStatus = data['userStatus'];
+    if (isPlainRecord(userStatus) && userStatus['isSignedIn'] === true) {
+      return false;
+    }
   }
 
-  const sample = bodyText.trimStart().slice(0, 512).toLowerCase();
-  if (
-    sample.startsWith('<!doctype') ||
-    sample.startsWith('<html') ||
-    sample.startsWith('<head') ||
-    sample.startsWith('<script')
-  ) {
-    return true;
-  }
-
-  return (
-    sample.includes('just a moment') ||
-    sample.includes('cf-browser-verification') ||
-    sample.includes('attention required! | cloudflare')
+  return errors.some(
+    (entry) =>
+      isPlainRecord(entry) &&
+      typeof entry['message'] === 'string' &&
+      matchesSessionRejectionPattern(entry['message']),
   );
 }
 
@@ -251,6 +298,7 @@ export class LeetCodeGraphQLClient {
   private readonly fetchFn: FetchLike;
   private readonly timeoutMs: number;
   private readonly userAgent: string;
+  private readonly maxResponseBytes?: number | undefined;
 
   constructor(options: LeetCodeGraphQLClientOptions = {}) {
     this.endpoint = validateHttpsEndpoint(options.endpoint ?? LEETCODE_GRAPHQL_ENDPOINT);
@@ -262,8 +310,17 @@ export class LeetCodeGraphQLClient {
         'leetcode',
       );
     }
+    if (options.maxResponseBytes !== undefined) {
+      if (!Number.isSafeInteger(options.maxResponseBytes) || options.maxResponseBytes <= 0) {
+        throw new ProviderConfigurationError(
+          'LeetCode GraphQL maxResponseBytes must be a positive integer.',
+          'leetcode',
+        );
+      }
+    }
     this.timeoutMs = timeoutMs;
     this.userAgent = options.userAgent ?? DEFAULT_LEETCODE_USER_AGENT;
+    this.maxResponseBytes = options.maxResponseBytes;
   }
 
   async executeRaw(request: LeetCodeGraphQLRequest): Promise<LeetCodeGraphQLRawResult> {
@@ -330,17 +387,57 @@ export class LeetCodeGraphQLClient {
         response.type === 'opaqueredirect' ||
         (response.status >= 300 && response.status < 400)
       ) {
+        if (response.body && !response.body.locked) {
+          void response.body.cancel().catch(() => {});
+        }
+        const status = response.status > 0 ? response.status : undefined;
         return {
           kind: 'redirect',
+          ...(status !== undefined ? { status } : {}),
+          reason:
+            status !== undefined
+              ? `LeetCode redirected the GraphQL request (HTTP ${status}).`
+              : 'LeetCode redirected the GraphQL request.',
+        };
+      }
+
+      const cfMitigated = response.headers.get('cf-mitigated')?.toLowerCase() ?? '';
+      if (cfMitigated.includes('challenge')) {
+        if (response.body && !response.body.locked) {
+          void response.body.cancel().catch(() => {});
+        }
+        return {
+          kind: 'html_challenge',
           status: response.status,
-          reason: `LeetCode redirected the GraphQL request (HTTP ${response.status}).`,
+          reason: 'LeetCode returned an HTML or anti-bot challenge response.',
         };
       }
 
       try {
-        bodyText = await readResponseText(response, controller.signal);
-      } catch {
+        bodyText = await readResponseText(response, controller.signal, this.maxResponseBytes);
+      } catch (error) {
+        if (error instanceof ResponseSizeLimitError) {
+          if (response.status === 429) {
+            return {
+              kind: 'rate_limited',
+              status: 429,
+              reason: 'LeetCode rate-limited the request (HTTP 429).',
+            };
+          }
+          return {
+            kind: 'response_too_large',
+            status: response.status,
+            reason: `LeetCode GraphQL response exceeded the ${this.maxResponseBytes}-byte size limit.`,
+          };
+        }
         const isTimeout = timedOut || controller.signal.aborted;
+        if (response.status === 429) {
+          return {
+            kind: 'rate_limited',
+            status: 429,
+            reason: 'LeetCode rate-limited the request (HTTP 429).',
+          };
+        }
         return {
           kind: 'network_error',
           timedOut: isTimeout,
@@ -355,6 +452,14 @@ export class LeetCodeGraphQLClient {
 
     const contentType = response.headers.get('content-type') ?? '';
 
+    if (isCloudflareChallengeResponse(response, bodyText)) {
+      return {
+        kind: 'html_challenge',
+        status: response.status,
+        reason: 'LeetCode returned an HTML or anti-bot challenge response.',
+      };
+    }
+
     if (response.status === 429) {
       return {
         kind: 'rate_limited',
@@ -368,14 +473,6 @@ export class LeetCodeGraphQLClient {
         kind: 'server_error',
         status: response.status,
         reason: `LeetCode returned a server error (HTTP ${response.status}).`,
-      };
-    }
-
-    if (looksLikeHtmlChallenge(contentType, bodyText)) {
-      return {
-        kind: 'html_challenge',
-        status: response.status,
-        reason: 'LeetCode returned an HTML or anti-bot challenge response.',
       };
     }
 
@@ -438,6 +535,9 @@ export class LeetCodeGraphQLClient {
         kind: 'graphql_errors',
         status: response.status,
         reason: 'LeetCode GraphQL returned errors.',
+        ...(hasConclusiveGraphQLSessionRejection(parsed, errors)
+          ? { hasSessionRejectionEvidence: true }
+          : {}),
       };
     }
 
@@ -498,6 +598,7 @@ export class LeetCodeGraphQLClient {
       case 'malformed_json':
       case 'graphql_errors':
       case 'invalid_payload':
+      case 'response_too_large':
         throw new RemoteSchemaError('leetcode', result.reason);
     }
   }

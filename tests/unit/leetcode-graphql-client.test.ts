@@ -472,4 +472,69 @@ describe('LeetCodeGraphQLClient', () => {
       expect(err.cause, item.label).toBeUndefined();
     }
   });
+
+  it('enforces maxResponseBytes configuration, cancels oversized streams, and detects conclusive GraphQL auth errors without storing raw messages', async () => {
+    expect(() => new LeetCodeGraphQLClient({ maxResponseBytes: 0 })).toThrow(
+      ProviderConfigurationError,
+    );
+    expect(() => new LeetCodeGraphQLClient({ maxResponseBytes: -1 })).toThrow(
+      ProviderConfigurationError,
+    );
+    expect(() => new LeetCodeGraphQLClient({ maxResponseBytes: 1.5 })).toThrow(
+      ProviderConfigurationError,
+    );
+
+    let cancelCalls = 0;
+    let streamRef: ReadableStream<Uint8Array> | undefined;
+    const client = new LeetCodeGraphQLClient({
+      maxResponseBytes: 32,
+      fetch: async () => {
+        const chunks = [
+          new TextEncoder().encode('{"data":{"submissionDetails":'),
+          new TextEncoder().encode(`{"secret":"${SENTINEL_SESSION}"}}}`),
+        ];
+        streamRef = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const next = chunks.shift();
+            if (next) {
+              controller.enqueue(next);
+            }
+          },
+          cancel() {
+            cancelCalls += 1;
+          },
+        });
+        return new Response(streamRef, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    const err = await client.execute({ query: 'query { ok }' }).catch((e: unknown) => e);
+    expect(cancelCalls).toBe(1);
+    expect(streamRef?.locked).toBe(false);
+    expect(err).toBeInstanceOf(RemoteSchemaError);
+    expect((err as RemoteSchemaError).message).not.toContain(SENTINEL_SESSION);
+
+    // Raw GraphQL errors retain only safe boolean hasSessionRejectionEvidence without raw message text.
+    const rawAuthClient = new LeetCodeGraphQLClient({
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            errors: [{ message: `Authentication credentials were not provided. ${SENTINEL_SESSION}` }],
+            data: { submissionDetails: null },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    });
+    const rawAuthResult = await rawAuthClient.executeRaw({ query: 'query { submissionDetails { statusCode } }' });
+    expect(rawAuthResult).toEqual({
+      kind: 'graphql_errors',
+      status: 200,
+      reason: 'LeetCode GraphQL returned errors.',
+      hasSessionRejectionEvidence: true,
+    });
+    expect(JSON.stringify(rawAuthResult)).not.toContain(SENTINEL_SESSION);
+  });
 });

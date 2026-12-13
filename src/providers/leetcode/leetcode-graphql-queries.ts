@@ -87,6 +87,29 @@ query questionOfToday {
 }
 `.trim();
 
+/**
+ * GraphQL query for fetching minimal submission status and performance metrics by submission ID.
+ * Intentionally excludes submitted source code, test inputs, expected outputs, and stdout.
+ */
+export const LEETCODE_SUBMISSION_DETAILS_QUERY = `
+query submissionDetails($submissionId: ID!) {
+  submissionDetails(submissionIdV2: $submissionId) {
+    runtime
+    memory
+    statusCode
+    totalCorrect
+    totalTestcases
+    lang {
+      name
+    }
+    question {
+      questionId
+      titleSlug
+    }
+  }
+}
+`.trim();
+
 export interface LeetCodeProblemSearchVariables {
   readonly categorySlug: string;
   readonly limit: number;

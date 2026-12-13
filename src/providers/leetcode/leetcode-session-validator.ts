@@ -153,10 +153,25 @@ export class LeetCodeSessionValidator implements LeetCodeSessionValidatorLike {
                 ? 'LeetCode returned HTTP 401 without a conclusive userStatus payload.'
                 : rawResult.reason,
         };
+      case 'graphql_errors':
+        if (rawResult.hasSessionRejectionEvidence === true) {
+          return {
+            state: 'unauthenticated',
+            authenticated: false,
+            checkedAt,
+            reason: 'LeetCode reports the session is signed out.',
+          };
+        }
+        return {
+          state: 'unverified',
+          authenticated: false,
+          checkedAt,
+          reason: rawResult.reason,
+        };
       case 'non_json_content_type':
       case 'malformed_json':
-      case 'graphql_errors':
       case 'invalid_payload':
+      case 'response_too_large':
         return {
           state: 'unverified',
           authenticated: false,

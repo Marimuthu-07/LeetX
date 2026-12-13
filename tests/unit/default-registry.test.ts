@@ -52,12 +52,17 @@ describe('createDefaultProviderRegistry submission integration', () => {
     const fetchMock = vi.fn<FetchLike>(async () => {
       return new Response(
         JSON.stringify({
-          state: 'SUCCESS',
-          status_code: 10,
-          status_msg: 'Accepted',
-          run_success: true,
-          runtime: 10,
-          memory: 15000,
+          data: {
+            submissionDetails: {
+              runtime: 45,
+              memory: 47032000,
+              statusCode: 10,
+              totalCorrect: 65,
+              totalTestcases: 65,
+              lang: { name: 'java' },
+              question: { questionId: '1', titleSlug: 'two-sum' },
+            },
+          },
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
@@ -79,12 +84,14 @@ describe('createDefaultProviderRegistry submission integration', () => {
     });
     expect(outcome.submissionId).toBe('555666');
     expect(outcome.status).toBe('accepted');
-    expect(outcome.runtimeMs).toBe(10);
-    expect(outcome.memoryKb).toBeUndefined();
+    expect(outcome.runtimeMs).toBe(45);
+    expect(outcome.memoryKb).toBe(47032);
+    expect(outcome.passedTestcases).toBe(65);
+    expect(outcome.totalTestcases).toBe(65);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe('https://leetcode.com/submissions/detail/555666/check/');
-    expect(init?.method).toBe('GET');
+    expect(url).toBe('https://leetcode.com/graphql/');
+    expect(init?.method).toBe('POST');
     expect((init?.headers as Record<string, string>)['User-Agent']).toBe(
       'LeetX-Status-Registry/1.0',
     );
