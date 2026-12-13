@@ -174,7 +174,8 @@ describe('leetx problem CLI integration (unit DI)', () => {
       remoteSearch: true,
       dailyChallenge: true,
       authentication: true,
-      submission: false,
+      submission: true,
+      submissionStatus: false,
     });
     expect(createAuthSpy).not.toHaveBeenCalled();
     expect(fetchSpy).not.toHaveBeenCalled();

@@ -65,7 +65,8 @@ export class LeetCodeProblemProvider implements ProblemProvider {
     remoteSearch: true,
     dailyChallenge: true,
     authentication: true,
-    submission: false,
+    submission: true,
+    submissionStatus: false,
   });
 
   private readonly client: LeetCodeGraphQLClient;

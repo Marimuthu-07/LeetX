@@ -377,13 +377,38 @@ export class RemoteProviderUnavailableError extends LeetxError {
   readonly providerId: string;
   readonly httpStatus?: number | undefined;
 
-  constructor(providerId: string, message?: string, httpStatus?: number) {
-    super(
-      'REMOTE_PROVIDER_UNAVAILABLE',
-      message ?? `Remote provider "${providerId}" is currently unavailable.`,
-    );
+  constructor(
+    providerId: string,
+    message?: string,
+    httpStatus?: number,
+    code = 'REMOTE_PROVIDER_UNAVAILABLE',
+  ) {
+    super(code, message ?? `Remote provider "${providerId}" is currently unavailable.`);
     this.providerId = providerId;
     this.httpStatus = httpStatus;
+  }
+}
+
+export class RemoteChallengeError extends RemoteProviderUnavailableError {
+  constructor(providerId: string, message?: string, httpStatus?: number) {
+    super(
+      providerId,
+      message ??
+        `Remote provider "${providerId}" blocked the request with an anti-bot or Cloudflare challenge.`,
+      httpStatus,
+      'REMOTE_CHALLENGE',
+    );
+  }
+}
+
+export class RemoteRateLimitError extends RemoteProviderUnavailableError {
+  constructor(providerId: string, message?: string, httpStatus = 429) {
+    super(
+      providerId,
+      message ?? `Remote provider "${providerId}" rate-limited the request.`,
+      httpStatus,
+      'REMOTE_RATE_LIMITED',
+    );
   }
 }
 
@@ -441,5 +466,20 @@ export class RemoteSubmissionError extends LeetxError {
       message ?? `Remote provider "${providerId}" rejected the submission.`,
     );
     this.providerId = providerId;
+  }
+}
+
+export class RemoteSubmissionOutcomeUnknownError extends LeetxError {
+  readonly providerId: string;
+  readonly httpStatus?: number | undefined;
+
+  constructor(providerId: string, message?: string, httpStatus?: number) {
+    super(
+      'REMOTE_SUBMISSION_OUTCOME_UNKNOWN',
+      message ??
+        `Remote submission to "${providerId}" may have been received and processed, but its final outcome could not be determined. Check your remote submissions before attempting to resubmit.`,
+    );
+    this.providerId = providerId;
+    this.httpStatus = httpStatus;
   }
 }

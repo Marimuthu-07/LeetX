@@ -7,8 +7,9 @@ import {
   type LeetCodeCredentialSource,
 } from './leetcode/leetcode-problem-provider.js';
 import { LeetCodeSessionValidator } from './leetcode/leetcode-session-validator.js';
+import { LeetCodeSubmissionProvider } from './leetcode/leetcode-submission-provider.js';
 import { ProviderRegistry } from './provider-registry.js';
-import type { AuthProvider, ProblemProvider } from './provider.interface.js';
+import type { AuthProvider, ProblemProvider, SubmissionProvider } from './provider.interface.js';
 
 export interface LazyLeetCodeAuth extends AuthProvider, LeetCodeCredentialSource {
   getStatus(): Promise<AuthStatus>;
@@ -21,6 +22,7 @@ export interface DefaultProviderRegistryOptions {
   readonly createAuthService?: (() => LazyLeetCodeAuth) | undefined;
   readonly authProvider?: AuthProvider | undefined;
   readonly credentials?: LeetCodeCredentialSource | undefined;
+  readonly submissionProvider?: SubmissionProvider | undefined;
 }
 
 /**
@@ -89,9 +91,19 @@ export function createDefaultProviderRegistry(
     credentials,
   });
 
+  const leetcodeSubmissionProvider =
+    options.submissionProvider ??
+    new LeetCodeSubmissionProvider({
+      fetch: options.fetch,
+      timeoutMs: options.timeoutMs,
+      userAgent: options.userAgent,
+      credentials,
+    });
+
   registry.register({
     problem: leetcodeProvider,
     auth: authProvider,
+    submission: leetcodeSubmissionProvider,
   });
 
   return registry;
