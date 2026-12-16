@@ -1,8 +1,6 @@
-import path from 'node:path';
 import chalk from 'chalk';
 import type { Command } from 'commander';
 import type { AuthStatus } from '../../auth/auth-status.js';
-import { LeetCodeAuthService } from '../../auth/leetcode-auth-service.js';
 import { DifficultySchema, type Difficulty } from '../../config/schema.js';
 import {
   AuthenticationRequiredError,
@@ -18,35 +16,29 @@ import {
 } from '../../core/errors.js';
 import type { ProblemManager } from '../../core/problem-manager.js';
 import {
-  createDefaultProviderRegistry,
-  type LazyLeetCodeAuth,
-} from '../../providers/default-registry.js';
-import type { FetchLike } from '../../providers/leetcode/leetcode-graphql-client.js';
-import {
   DEFAULT_LEETCODE_SEARCH_LIMIT,
   MAX_LEETCODE_SEARCH_LIMIT,
 } from '../../providers/leetcode/leetcode-graphql-queries.js';
 import { adaptNormalizedQuestionToProblemDetail } from '../../providers/leetcode/leetcode-problem-adapter.js';
 import { LeetCodeProblemProvider } from '../../providers/leetcode/leetcode-problem-provider.js';
-import { LeetCodeSessionValidator } from '../../providers/leetcode/leetcode-session-validator.js';
-import type { ProviderRegistry } from '../../providers/provider-registry.js';
 import type { ProblemDetail, ProblemSummary } from '../../providers/provider.interface.js';
-import { pathExists } from '../../storage/atomic-fs.js';
-import { JsonStorageBackend } from '../../storage/json-storage.js';
-import { getConfigPath } from '../../utils/paths.js';
 import { createCliContext } from '../context.js';
+import {
+  createCliProviderRegistryGetter,
+  createLazyLeetCodeAuthGetter,
+  normalizeExplicitProvider,
+  resolveDefaultWorkspaceProvider,
+  resolveSelectedProvider,
+  type ProviderCommandDependencies,
+} from '../provider-resolution.js';
 import { isInteractiveTerminal } from '../prompts/confirm.js';
 import { printLocalPickResult, runLocalPickFlow, type PickCommandOptions } from './pick.js';
 
 const QUALIFIED_PREFIX_REGEX = /^[a-z0-9][a-z0-9_-]*$/;
 const POSITIVE_INT_STRING_REGEX = /^[1-9]\d*$/;
 
-export interface ProblemCommandDependencies {
-  readonly createProviderRegistry?: (() => ProviderRegistry) | undefined;
-  readonly createAuthService?: (() => LazyLeetCodeAuth) | undefined;
-  readonly fetch?: FetchLike | undefined;
+export interface ProblemCommandDependencies extends ProviderCommandDependencies {
   readonly createProblemManager?: ((workspaceRoot?: string) => ProblemManager) | undefined;
-  readonly readDefaultProvider?: ((workspaceRoot: string) => Promise<string | undefined>) | undefined;
   readonly isInteractive?: (() => boolean) | undefined;
 }
 
@@ -74,14 +66,6 @@ interface ParsedIdentifier {
   readonly raw: string;
   readonly prefix?: string | undefined;
   readonly value: string;
-}
-
-function normalizeExplicitProvider(rawProvider: string): string {
-  const normalized = rawProvider.trim().toLowerCase();
-  if (normalized.length === 0) {
-    throw new InvalidIdentifierError('provider', rawProvider, 'Provider ID cannot be empty.');
-  }
-  return normalized;
 }
 
 function parseQualifiedIdentifier(rawIdentifier: string): ParsedIdentifier {
@@ -113,33 +97,6 @@ function parseQualifiedIdentifier(rawIdentifier: string): ParsedIdentifier {
   }
 
   return { raw: trimmed, prefix, value };
-}
-
-async function resolveDefaultWorkspaceProvider(
-  workspaceRoot: string | undefined,
-  readDefaultProvider?: (workspaceRoot: string) => Promise<string | undefined>,
-): Promise<string> {
-  const resolvedRoot = path.resolve(workspaceRoot ?? process.cwd());
-  if (readDefaultProvider) {
-    return (await readDefaultProvider(resolvedRoot)) ?? 'local';
-  }
-  if (!(await pathExists(getConfigPath(resolvedRoot)))) {
-    return 'local';
-  }
-  const storage = new JsonStorageBackend(resolvedRoot);
-  const config = await storage.readConfig();
-  return config.defaultProvider;
-}
-
-async function resolveSelectedProvider(
-  explicitProvider: string | undefined,
-  workspaceRoot: string | undefined,
-  deps: ProblemCommandDependencies,
-): Promise<string> {
-  if (explicitProvider !== undefined) {
-    return normalizeExplicitProvider(explicitProvider);
-  }
-  return resolveDefaultWorkspaceProvider(workspaceRoot, deps.readDefaultProvider);
 }
 
 function parseSearchDifficulty(raw?: string): Difficulty | undefined {
@@ -274,28 +231,8 @@ export function registerProblemCommand(
   const getProblemManager = (workspaceRoot?: string): ProblemManager =>
     deps.createProblemManager?.(workspaceRoot) ?? createCliContext(workspaceRoot).problemManager;
 
-  const getAuth = (() => {
-    let authInstance: LazyLeetCodeAuth | undefined;
-    return (): LazyLeetCodeAuth => {
-      if (!authInstance) {
-        authInstance =
-          deps.createAuthService?.() ??
-          new LeetCodeAuthService({
-            ...(deps.fetch !== undefined
-              ? { validator: new LeetCodeSessionValidator({ fetch: deps.fetch }) }
-              : {}),
-          });
-      }
-      return authInstance;
-    };
-  })();
-
-  const getRegistry = (): ProviderRegistry =>
-    deps.createProviderRegistry?.() ??
-    createDefaultProviderRegistry({
-      fetch: deps.fetch,
-      createAuthService: () => getAuth(),
-    });
+  const getAuth = createLazyLeetCodeAuthGetter(deps);
+  const getRegistry = createCliProviderRegistryGetter(deps, getAuth);
 
   const problemCmd = program
     .command('problem')

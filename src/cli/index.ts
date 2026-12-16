@@ -26,11 +26,16 @@ import { registerSetupCommand } from './commands/setup.js';
 import { registerShowCommand } from './commands/show.js';
 import { registerSignatureCommand } from './commands/signature.js';
 import { registerStatusCommand } from './commands/status.js';
+import {
+  registerSubmitCommand,
+  type SubmitCommandDependencies,
+} from './commands/submit.js';
 import { registerTestCommand } from './commands/test.js';
 
 export interface CliDependencies {
   readonly auth?: AuthCommandDependencies | undefined;
   readonly problem?: ProblemCommandDependencies | undefined;
+  readonly submit?: SubmitCommandDependencies | undefined;
 }
 
 export function createProgram(deps: CliDependencies = {}): Command {
@@ -62,6 +67,7 @@ export function createProgram(deps: CliDependencies = {}): Command {
   registerCompareCommand(program);
   registerTestCommand(program);
   registerSignatureCommand(program);
+  registerSubmitCommand(program, deps.submit);
 
   return program;
 }
