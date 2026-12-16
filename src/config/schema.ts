@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { z } from 'zod';
+import { isValidEntryFileName } from '../utils/paths.js';
 import {
   CURRENT_SCHEMA_VERSION,
   DEFAULT_DIRECTORY_CONFIG,
@@ -127,8 +128,16 @@ export const ProblemMetadataSchema = z.object({
   updatedAt: IsoTimestampSchema,
 });
 
+export const SafeEntryFileSchema = z
+  .string()
+  .min(1, 'Entry filename cannot be empty.')
+  .refine(
+    isValidEntryFileName,
+    'Entry filename must be a single safe relative filename without path separators or traversal.',
+  );
+
 export const ApproachLanguageStateSchema = z.object({
-  entryFile: z.string().min(1),
+  entryFile: SafeEntryFileSchema,
   status: z.enum(['stub', 'wip', 'passing', 'submitted']).default('stub'),
   lastTestedAt: IsoTimestampSchema.optional(),
   lastRunSummary: z
@@ -211,7 +220,7 @@ export const SubmissionManifestEntrySchema = z.object({
   languageId: z.string().min(1),
   approachName: z.string().min(1),
   sourceFile: z.string().min(1),
-  entryFile: z.string().min(1),
+  entryFile: SafeEntryFileSchema,
   promotedAt: IsoTimestampSchema,
   stale: z.boolean().optional(),
   staleReason: z.string().min(1).optional(),

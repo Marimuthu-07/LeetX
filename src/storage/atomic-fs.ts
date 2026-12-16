@@ -16,6 +16,7 @@ import path from 'node:path';
 import type { ZodType } from 'zod';
 import {
   AtomicFileCleanupError,
+  LeetxError,
   StorageCorruptionError,
   type AtomicCleanupFailure,
 } from '../core/errors.js';
@@ -437,4 +438,229 @@ export async function readValidatedJson<T>(
   }
 
   return result.data;
+}
+
+export interface FileStatLike {
+  readonly dev?: number | bigint;
+  readonly ino?: number | bigint;
+  isFile(): boolean;
+  isDirectory(): boolean;
+  isSymbolicLink(): boolean;
+}
+
+export function isFileStatLike(value: unknown): value is FileStatLike {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as FileStatLike).isFile === 'function' &&
+    typeof (value as FileStatLike).isDirectory === 'function' &&
+    typeof (value as FileStatLike).isSymbolicLink === 'function'
+  );
+}
+
+/**
+ * Validates via `lstat` (and `realpath` when using the default filesystem) that `filePath` is
+ * strictly contained inside `expectedDir`, is not a symbolic link, and is a regular file.
+ * Throws `LeetxError('UNSAFE_PATH', ...)` on unsafe paths or non-regular targets, and returns
+ * `false` when `filePath` does not exist (`ENOENT`).
+ */
+export async function verifyRegularFileTarget(
+  filePath: string,
+  expectedDir: string,
+  options?: {
+    readonly lstatFn?: ((targetPath: string) => Promise<unknown>) | undefined;
+  },
+): Promise<{ readonly exists: false } | { readonly exists: true; readonly stat: unknown }> {
+  const resolvedDir = path.resolve(expectedDir);
+  const resolvedTarget = path.resolve(filePath);
+  if (path.dirname(resolvedTarget) !== resolvedDir) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Refusing to access solution path "${resolvedTarget}" outside "${resolvedDir}".`,
+    );
+  }
+
+  const lstatFn = options?.lstatFn ?? lstat;
+  let dirExists = true;
+  let dirStat: unknown;
+  try {
+    dirStat = await lstatFn(resolvedDir);
+  } catch (error) {
+    if (!isEnoentError(error)) {
+      throw error;
+    }
+    dirExists = false;
+  }
+
+  if (dirExists && isFileStatLike(dirStat)) {
+    if (dirStat.isSymbolicLink()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to access symlinked language directory "${resolvedDir}".`,
+      );
+    }
+    if (!dirStat.isDirectory()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Expected language directory "${resolvedDir}" to be a directory.`,
+      );
+    }
+  }
+
+  let targetStat: unknown;
+  try {
+    targetStat = await lstatFn(resolvedTarget);
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return { exists: false };
+    }
+    throw error;
+  }
+
+  if (isFileStatLike(targetStat)) {
+    if (targetStat.isSymbolicLink()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to use symlinked solution file "${resolvedTarget}".`,
+      );
+    }
+    if (!targetStat.isFile()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to use non-regular solution file "${resolvedTarget}".`,
+      );
+    }
+  }
+
+  if (lstatFn === lstat) {
+    const [realDir, realTarget] = await Promise.all([
+      realpath(resolvedDir),
+      realpath(resolvedTarget),
+    ]);
+    if (
+      path.dirname(realTarget) !== realDir ||
+      path.basename(realTarget) !== path.basename(resolvedTarget)
+    ) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Resolved solution path "${realTarget}" escapes language directory "${realDir}".`,
+      );
+    }
+  }
+
+  return { exists: true, stat: targetStat };
+}
+
+/**
+ * Safely reads a regular UTF-8 file using `lstat`, `O_NOFOLLOW` (where supported), and `fstat`
+ * inode verification on the open descriptor to mitigate symlink/TOCTOU races and reject
+ * directories, sockets, FIFOs, devices, and symbolic links.
+ */
+export async function readRegularFileSafely(
+  filePath: string,
+  options?: {
+    readonly expectedDir?: string | undefined;
+  },
+): Promise<string> {
+  const resolvedTarget = path.resolve(filePath);
+  let resolvedDir: string | undefined;
+
+  if (options?.expectedDir !== undefined) {
+    resolvedDir = path.resolve(options.expectedDir);
+    if (path.dirname(resolvedTarget) !== resolvedDir) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to read path "${resolvedTarget}" outside "${resolvedDir}".`,
+      );
+    }
+    const dirStat = await lstat(resolvedDir);
+    if (dirStat.isSymbolicLink()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to read from symlinked directory "${resolvedDir}".`,
+      );
+    }
+    if (!dirStat.isDirectory()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Expected directory "${resolvedDir}" is not a directory.`,
+      );
+    }
+  }
+
+  const targetLstat = await lstat(resolvedTarget);
+  if (targetLstat.isSymbolicLink()) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Refusing to read symlinked solution file "${resolvedTarget}".`,
+    );
+  }
+  if (!targetLstat.isFile()) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Refusing to read non-regular solution file "${resolvedTarget}".`,
+    );
+  }
+
+  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+  const flags = fsConstants.O_RDONLY | noFollowFlag;
+
+  let handle;
+  try {
+    handle = await open(resolvedTarget, flags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ELOOP') {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to read symlinked solution file "${resolvedTarget}".`,
+      );
+    }
+    if (code === 'EISDIR') {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to read directory "${resolvedTarget}" as a solution file.`,
+      );
+    }
+    throw error;
+  }
+
+  try {
+    const fdStat = await handle.stat();
+    if (!fdStat.isFile()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to read non-regular solution file "${resolvedTarget}".`,
+      );
+    }
+    if (
+      targetLstat.ino !== 0 &&
+      (fdStat.dev !== targetLstat.dev || fdStat.ino !== targetLstat.ino)
+    ) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Solution file "${resolvedTarget}" changed unexpectedly during read.`,
+      );
+    }
+
+    if (resolvedDir !== undefined) {
+      const [realDir, realTarget] = await Promise.all([
+        realpath(resolvedDir),
+        realpath(resolvedTarget),
+      ]);
+      if (
+        path.dirname(realTarget) !== realDir ||
+        path.basename(realTarget) !== path.basename(resolvedTarget)
+      ) {
+        throw new LeetxError(
+          'UNSAFE_PATH',
+          `Resolved solution path "${realTarget}" escapes directory "${realDir}".`,
+        );
+      }
+    }
+
+    return await handle.readFile({ encoding: 'utf8' });
+  } finally {
+    await handle.close();
+  }
 }

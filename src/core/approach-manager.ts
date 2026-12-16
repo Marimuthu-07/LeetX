@@ -25,6 +25,7 @@ import {
   pathExistsStrict,
   removeIgnoringEnoent,
   resolveRealLockKey,
+  verifyRegularFileTarget,
   withInProcessLock,
 } from '../storage/atomic-fs.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
@@ -33,6 +34,7 @@ import {
   resolveApproachLanguageDir,
   resolveProblemSubdirs,
   validateApproachName,
+  validateEntryFileName,
 } from '../utils/paths.js';
 import {
   ApproachNotFoundError,
@@ -718,10 +720,15 @@ export class ApproachManager {
 
       const approach = await this.storage.readApproach(approachDir);
       const existingLangState = approach.languages[descriptor.id];
-      const entryFile = existingLangState?.entryFile ?? descriptor.defaultEntryFile;
+      const entryFile = validateEntryFileName(
+        existingLangState?.entryFile ?? descriptor.defaultEntryFile,
+      );
       const filePath = path.join(langDir, entryFile);
+      const targetCheck = await verifyRegularFileTarget(filePath, langDir, {
+        lstatFn: this.lstatFn,
+      });
 
-      if (!existingLangState || !(await pathExistsStrict(filePath, this.lstatFn))) {
+      if (!existingLangState || !targetCheck.exists) {
         throw new ConflictError(
           `Language "${descriptor.id}" has not been added to approach "${approachName}" for problem #${problem.id}. Run "leetx approach ${problem.id} add --name ${approachName} --lang ${descriptor.id}".`,
         );
@@ -747,10 +754,15 @@ export class ApproachManager {
 
       const originalApproach = await this.storage.readApproach(approachDir);
       const lockedLangState = originalApproach.languages[descriptor.id];
-      const lockedEntryFile = lockedLangState?.entryFile ?? descriptor.defaultEntryFile;
+      const lockedEntryFile = validateEntryFileName(
+        lockedLangState?.entryFile ?? descriptor.defaultEntryFile,
+      );
       const lockedFilePath = path.join(langDir, lockedEntryFile);
 
-      const fileExistsAlready = await pathExistsStrict(lockedFilePath, this.lstatFn);
+      const existingTarget = await verifyRegularFileTarget(lockedFilePath, langDir, {
+        lstatFn: this.lstatFn,
+      });
+      const fileExistsAlready = existingTarget.exists;
       if (lockedLangState && fileExistsAlready) {
         return {
           problemDir,

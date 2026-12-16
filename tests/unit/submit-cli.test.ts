@@ -1,4 +1,14 @@
-import { mkdtemp, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -18,12 +28,15 @@ import {
 import type { ProblemMetadata } from '../../src/config/schema.js';
 import { ApproachManager, type ResolvedSolutionFile } from '../../src/core/approach-manager.js';
 import {
+  AuthenticationRequiredError,
   KeychainUnavailableError,
+  LeetxError,
   RemoteChallengeError,
   RemoteProviderUnavailableError,
   RemoteRateLimitError,
   RemoteSubmissionError,
   RemoteSubmissionOutcomeUnknownError,
+  SessionExpiredError,
 } from '../../src/core/errors.js';
 import { ProblemManager } from '../../src/core/problem-manager.js';
 import { SubmissionManager } from '../../src/core/submission-manager.js';
@@ -35,7 +48,7 @@ import type {
   ProblemDetail,
   SubmissionProvider,
 } from '../../src/providers/provider.interface.js';
-import { pathExists } from '../../src/storage/atomic-fs.js';
+import { pathExists, readRegularFileSafely } from '../../src/storage/atomic-fs.js';
 import { JsonStorageBackend } from '../../src/storage/json-storage.js';
 
 const SECRET_SESSION = 'SUBMIT_CLI_SESSION_SECRET_777';
@@ -1071,7 +1084,7 @@ describe('leetx submit CLI', () => {
       });
       expect(rejectedRes.exitCode).toBe(1);
       expect(rejectedRes.stderr).toContain('REMOTE_SUBMISSION_ERROR');
-      expect(rejectedRes.stderr).toContain('Submission too frequent');
+      expect(rejectedRes.stderr).toContain('Remote provider "leetcode" rejected the submission.');
       expect(rejectedRes.stderr).not.toContain(SECRET_SESSION);
       expect(rejectedRes.stderr).not.toContain(SECRET_CSRF);
       expect(rejectedFetch).toHaveBeenCalledTimes(1);
@@ -1232,6 +1245,900 @@ describe('leetx submit CLI', () => {
       expect(
         await stat(path.join(setup.problemDir, 'submissions', SUBMISSION_MANIFEST_FILE_NAME)),
       ).toBeDefined();
+    });
+  });
+
+  describe('Phase 4.4.3C hardening and additional edge cases', () => {
+    it('rejects traversal, absolute, and separator-containing entryFile values without mutating workspace', async () => {
+      const setup = await setupHydratedWorkspace({
+        defaultProvider: 'leetcode',
+        javaCode: 'class Solution {}\n',
+      });
+      const approachDir = path.join(setup.problemDir, 'approaches', 'optimal');
+      const approachJsonPath = path.join(approachDir, APPROACH_FILE_NAME);
+      const originalApproachRaw = await readFile(approachJsonPath, 'utf8');
+      const parsedApproach = JSON.parse(originalApproachRaw) as {
+        languages: Record<string, { entryFile: string; status: string; leetcodeAccepted: boolean }>;
+      };
+
+      const submitSpy = vi.fn();
+      const registry = new ProviderRegistry();
+      registry.register({
+        problem: {
+          id: 'leetcode',
+          displayName: 'LeetCode',
+          capabilities: {
+            remoteSearch: true,
+            dailyChallenge: false,
+            authentication: true,
+            submission: true,
+          },
+          searchProblems: async () => [],
+          getProblem: async () => makeRemoteDetail(),
+        },
+        auth: {
+          isAuthenticated: async () => true,
+          loginInteractive: async () => {},
+          logout: async () => {},
+        },
+        submission: { submitSolution: submitSpy },
+      });
+
+      const unsafeEntryFiles = [
+        '../secret.java',
+        '..\\secret.java',
+        'sub/Solution.java',
+        'sub\\Solution.java',
+        '/etc/passwd',
+        'C:\\Solution.java',
+        'C:Solution.java',
+        'Solution\0.java',
+        '',
+        '   ',
+      ];
+
+      for (const badEntry of unsafeEntryFiles) {
+        // 1. Tampered approach.json on disk -> rejected at schema/storage validation
+        const tampered = structuredClone(parsedApproach);
+        tampered.languages['java']!.entryFile = badEntry;
+        await writeFile(approachJsonPath, JSON.stringify(tampered, null, 2), 'utf8');
+
+        const cliDiskRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+          submit: { createProviderRegistry: () => registry },
+        });
+        expect(cliDiskRes.exitCode).toBe(1);
+        expect(cliDiskRes.stderr).toContain('STORAGE_CORRUPTION');
+        expect(cliDiskRes.stdout).toBe('');
+
+        // 2. Unvalidated storage backend -> rejected by ApproachManager.resolveSolutionFile with UNSAFE_PATH
+        const unvalidatedStorage = new JsonStorageBackend(setup.ws);
+        vi.spyOn(unvalidatedStorage, 'readApproach').mockResolvedValueOnce(
+          tampered as unknown as Awaited<ReturnType<JsonStorageBackend['readApproach']>>,
+        );
+        const pm = new ProblemManager(setup.ws, unvalidatedStorage);
+        const am = new ApproachManager(unvalidatedStorage, pm);
+        const err = await am
+          .resolveSolutionFile({
+            problemIdentifier: setup.problemId,
+            approachName: 'optimal',
+            language: 'java',
+            createLanguageIfMissing: false,
+          })
+          .catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(LeetxError);
+        expect((err as LeetxError).code).toBe('UNSAFE_PATH');
+      }
+
+      // Restore original approach.json and verify no extra files were created
+      await writeFile(approachJsonPath, originalApproachRaw, 'utf8');
+      expect(submitSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects symlink targets and directory targets, and accepts valid regular solution files without workspace mutation', async () => {
+      const setup = await setupHydratedWorkspace({
+        defaultProvider: 'leetcode',
+        javaCode: 'class Solution { int ok = 1; }\n',
+      });
+
+      const secretOutside = path.join(setup.ws, 'outside-secret.txt');
+      await writeFile(secretOutside, 'TOP_SECRET_OUTSIDE_CONTENT\n', 'utf8');
+
+      const submitSpy = vi.fn<SubmissionProvider['submitSolution']>(async () => ({
+        submissionId: '555001',
+        status: 'pending',
+      }));
+      const registry = new ProviderRegistry();
+      registry.register({
+        problem: {
+          id: 'leetcode',
+          displayName: 'LeetCode',
+          capabilities: {
+            remoteSearch: true,
+            dailyChallenge: false,
+            authentication: true,
+            submission: true,
+          },
+          searchProblems: async () => [],
+          getProblem: async () => makeRemoteDetail(),
+        },
+        auth: {
+          isAuthenticated: async () => true,
+          loginInteractive: async () => {},
+          logout: async () => {},
+        },
+        submission: { submitSolution: submitSpy },
+      });
+
+      // 1. Valid regular solution file succeeds via resolveSolutionFile, readRegularFileSafely, and CLI
+      const am = new ApproachManager(setup.storage, new ProblemManager(setup.ws, setup.storage));
+      const resolvedOk = await am.resolveSolutionFile({
+        problemIdentifier: setup.problemId,
+        approachName: 'optimal',
+        language: 'java',
+        createLanguageIfMissing: false,
+      });
+      expect(
+        await readRegularFileSafely(resolvedOk.filePath, {
+          expectedDir: path.dirname(resolvedOk.filePath),
+        }),
+      ).toBe('class Solution { int ok = 1; }\n');
+
+      const validRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+        submit: { createProviderRegistry: () => registry },
+      });
+      expect(validRes.exitCode).toBe(0);
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Replace Solution.java with a symlink -> rejected in resolveSolutionFile, readRegularFileSafely, and CLI
+      submitSpy.mockClear();
+      await unlink(setup.optimalJavaPath);
+      await symlink(secretOutside, setup.optimalJavaPath);
+
+      const snapshotSymlink = await snapshotWorkspaceTree(setup.ws);
+
+      const symlinkResolveErr = await am
+        .resolveSolutionFile({
+          problemIdentifier: setup.problemId,
+          approachName: 'optimal',
+          language: 'java',
+          createLanguageIfMissing: false,
+        })
+        .catch((e: unknown) => e);
+      expect(symlinkResolveErr).toBeInstanceOf(LeetxError);
+      expect((symlinkResolveErr as LeetxError).code).toBe('UNSAFE_PATH');
+
+      const symlinkReadErr = await readRegularFileSafely(setup.optimalJavaPath, {
+        expectedDir: path.dirname(setup.optimalJavaPath),
+      }).catch((e: unknown) => e);
+      expect(symlinkReadErr).toBeInstanceOf(LeetxError);
+      expect((symlinkReadErr as LeetxError).code).toBe('UNSAFE_PATH');
+
+      const symlinkCliRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+        submit: { createProviderRegistry: () => registry },
+      });
+      expect(symlinkCliRes.exitCode).toBe(1);
+      expect(symlinkCliRes.stderr).toContain('UNSAFE_PATH');
+      expect(symlinkCliRes.stdout).toBe('');
+      expect(submitSpy).not.toHaveBeenCalled();
+      expect(await snapshotWorkspaceTree(setup.ws)).toEqual(snapshotSymlink);
+
+      // 3. Replace Solution.java with a directory -> rejected in resolveSolutionFile, readRegularFileSafely, and CLI
+      await unlink(setup.optimalJavaPath);
+      await mkdir(setup.optimalJavaPath);
+
+      const snapshotDir = await snapshotWorkspaceTree(setup.ws);
+
+      const dirResolveErr = await am
+        .resolveSolutionFile({
+          problemIdentifier: setup.problemId,
+          approachName: 'optimal',
+          language: 'java',
+          createLanguageIfMissing: false,
+        })
+        .catch((e: unknown) => e);
+      expect(dirResolveErr).toBeInstanceOf(LeetxError);
+      expect((dirResolveErr as LeetxError).code).toBe('UNSAFE_PATH');
+
+      const dirReadErr = await readRegularFileSafely(setup.optimalJavaPath, {
+        expectedDir: path.dirname(setup.optimalJavaPath),
+      }).catch((e: unknown) => e);
+      expect(dirReadErr).toBeInstanceOf(LeetxError);
+      expect((dirReadErr as LeetxError).code).toBe('UNSAFE_PATH');
+
+      const dirCliRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+        submit: { createProviderRegistry: () => registry },
+      });
+      expect(dirCliRes.exitCode).toBe(1);
+      expect(dirCliRes.stderr).toContain('UNSAFE_PATH');
+      expect(dirCliRes.stdout).toBe('');
+      expect(submitSpy).not.toHaveBeenCalled();
+      expect(await snapshotWorkspaceTree(setup.ws)).toEqual(snapshotDir);
+    });
+
+    it('sanitizes unexpected file-read and provider exceptions while preserving LeetxError propagation', async () => {
+      const secretCode = 'class Solution { String k = "SECRET_BODY_CODE_999"; }\n';
+      const setup = await setupHydratedWorkspace({
+        defaultProvider: 'leetcode',
+        javaCode: secretCode,
+      });
+
+      const submitSpy = vi.fn<SubmissionProvider['submitSolution']>();
+      const registry = new ProviderRegistry();
+      registry.register({
+        problem: {
+          id: 'leetcode',
+          displayName: 'LeetCode',
+          capabilities: {
+            remoteSearch: true,
+            dailyChallenge: false,
+            authentication: true,
+            submission: true,
+          },
+          searchProblems: async () => [],
+          getProblem: async () => makeRemoteDetail(),
+        },
+        auth: {
+          isAuthenticated: async () => true,
+          loginInteractive: async () => {},
+          logout: async () => {},
+        },
+        submission: { submitSolution: submitSpy },
+      });
+
+      // 1. Unexpected file-read exception containing secrets -> sanitized SUBMISSION_FILE_READ_ERROR, no stdout
+      const fileErr = Object.assign(
+        new Error(`EACCES reading ${SECRET_SESSION} ${SECRET_CSRF} ${secretCode}`),
+        { code: 'EACCES' },
+      );
+      const fileErrRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+        submit: {
+          createProviderRegistry: () => registry,
+          readFile: async () => {
+            throw fileErr;
+          },
+        },
+      });
+      expect(fileErrRes.exitCode).toBe(1);
+      expect(fileErrRes.stderr).toContain('SUBMISSION_FILE_READ_ERROR');
+      expect(fileErrRes.stderr).toContain('EACCES');
+      expect(fileErrRes.stderr).not.toContain(SECRET_SESSION);
+      expect(fileErrRes.stderr).not.toContain(SECRET_CSRF);
+      expect(fileErrRes.stderr).not.toContain('SECRET_BODY_CODE_999');
+      expect(fileErrRes.stdout).toBe('');
+      expect(submitSpy).not.toHaveBeenCalled();
+
+      // 2. Unexpected provider exception containing simulated secrets -> sanitized SUBMISSION_FAILED, no retry, no stdout
+      submitSpy.mockRejectedValueOnce(
+        Object.assign(
+          new TypeError(
+            `Cookie=LEETCODE_SESSION=${SECRET_SESSION}; x-csrftoken=${SECRET_CSRF}; Authorization: Bearer tok; body=${secretCode}`,
+          ),
+          { code: 'ECONNRESET' },
+        ),
+      );
+      const providerErrRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+        submit: { createProviderRegistry: () => registry },
+      });
+      expect(providerErrRes.exitCode).toBe(1);
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+      expect(providerErrRes.stderr).toContain('SUBMISSION_FAILED');
+      expect(providerErrRes.stderr).toContain('leetcode');
+      expect(providerErrRes.stderr).toContain('TypeError');
+      expect(providerErrRes.stderr).toContain('ECONNRESET');
+      expect(providerErrRes.stderr).not.toContain(SECRET_SESSION);
+      expect(providerErrRes.stderr).not.toContain(SECRET_CSRF);
+      expect(providerErrRes.stderr).not.toContain('SECRET_BODY_CODE_999');
+      expect(providerErrRes.stderr).not.toContain('Bearer tok');
+      expect(providerErrRes.stdout).toBe('');
+
+      // 3. Untrusted LeetxError instances from injected deps.readFile are sanitized (never leak code or secrets)
+      submitSpy.mockClear();
+      const untrustedFileLeetxErr = new LeetxError(
+        'UNSAFE_PATH',
+        `File read leaked code=${secretCode} LEETCODE_SESSION=${SECRET_SESSION} csrftoken=${SECRET_CSRF}`,
+        3,
+      );
+      const untrustedFileErrRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+        submit: {
+          createProviderRegistry: () => registry,
+          readFile: async () => {
+            throw untrustedFileLeetxErr;
+          },
+        },
+      });
+      expect(untrustedFileErrRes.exitCode).toBe(1);
+      expect(untrustedFileErrRes.stderr).toContain('SUBMISSION_FILE_READ_ERROR');
+      expect(untrustedFileErrRes.stderr).not.toContain('SECRET_BODY_CODE_999');
+      expect(untrustedFileErrRes.stderr).not.toContain(SECRET_SESSION);
+      expect(untrustedFileErrRes.stderr).not.toContain(SECRET_CSRF);
+      expect(untrustedFileErrRes.stderr).not.toContain('File read leaked');
+      expect(untrustedFileErrRes.stdout).toBe('');
+      expect(submitSpy).not.toHaveBeenCalled();
+
+      // 4. Untrusted LeetxError from custom provider containing code or credentials is sanitized
+      submitSpy.mockClear();
+      submitSpy.mockRejectedValueOnce(
+        new LeetxError('LEAKED_CODE_ERR', `Compile failed on ${secretCode}`, 2),
+      );
+      const leakedCodeRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+        submit: { createProviderRegistry: () => registry },
+      });
+      expect(leakedCodeRes.exitCode).toBe(1);
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+      expect(leakedCodeRes.stderr).toContain('SUBMISSION_FAILED');
+      expect(leakedCodeRes.stderr).toContain('code=LEAKED_CODE_ERR');
+      expect(leakedCodeRes.stderr).not.toContain('SECRET_BODY_CODE_999');
+      expect(leakedCodeRes.stderr).not.toContain('Compile failed on');
+      expect(leakedCodeRes.stdout).toBe('');
+
+      submitSpy.mockClear();
+      submitSpy.mockRejectedValueOnce(
+        new LeetxError(
+          'LEAKED_CRED_ERR',
+          `Rejected with LEETCODE_SESSION=secret-value csrftoken=${SECRET_CSRF}`,
+          2,
+        ),
+      );
+      const leakedCredRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+        submit: { createProviderRegistry: () => registry },
+      });
+      expect(leakedCredRes.exitCode).toBe(1);
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+      expect(leakedCredRes.stderr).toContain('SUBMISSION_FAILED');
+      expect(leakedCredRes.stderr).not.toContain('secret-value');
+      expect(leakedCredRes.stderr).not.toContain(SECRET_CSRF);
+      expect(leakedCredRes.stderr).not.toContain('LEETCODE_SESSION=');
+      expect(leakedCredRes.stdout).toBe('');
+
+      // 5. Known internal error types reconstruct canonical safe CLI errors even if constructed with secrets
+      for (const scenario of [
+        {
+          error: new AuthenticationRequiredError(`LEETCODE_SESSION=secret-value ${secretCode}`),
+          expectedCode: 'AUTH_REQUIRED',
+          expectedText: 'LeetCode authentication is required. Run "leetx auth login" first.',
+        },
+        {
+          error: new SessionExpiredError(`LEETCODE_SESSION=secret-value ${secretCode}`),
+          expectedCode: 'AUTH_SESSION_EXPIRED',
+          expectedText: 'LeetCode session has expired or signed out. Run "leetx auth login" to re-authenticate.',
+        },
+        {
+          error: new KeychainUnavailableError('read', `LEETCODE_SESSION=secret-value ${secretCode}`),
+          expectedCode: 'KEYCHAIN_UNAVAILABLE',
+          expectedText: 'OS credential store is unavailable or locked during credential read.',
+        },
+        {
+          error: new RemoteChallengeError('custom-provider', `LEETCODE_SESSION=secret-value ${secretCode}`, 403),
+          expectedCode: 'REMOTE_CHALLENGE',
+          expectedText: 'Remote provider "leetcode" blocked the request with an anti-bot or Cloudflare challenge.',
+        },
+        {
+          error: new RemoteRateLimitError('custom-provider', `LEETCODE_SESSION=secret-value ${secretCode}`, 429),
+          expectedCode: 'REMOTE_RATE_LIMITED',
+          expectedText: 'Remote provider "leetcode" rate-limited the request.',
+        },
+        {
+          error: new RemoteProviderUnavailableError('custom-provider', `LEETCODE_SESSION=secret-value ${secretCode}`, 503),
+          expectedCode: 'REMOTE_PROVIDER_UNAVAILABLE',
+          expectedText: 'Remote provider "leetcode" is currently unavailable (HTTP 503).',
+        },
+        {
+          error: new RemoteSubmissionError('custom-provider', `Server response contained ${secretCode}`),
+          expectedCode: 'REMOTE_SUBMISSION_ERROR',
+          expectedText: 'Remote provider "leetcode" rejected the submission.',
+        },
+        {
+          error: new RemoteSubmissionError('leetcode', `LEETCODE_SESSION=secret-value ${secretCode}`),
+          expectedCode: 'REMOTE_SUBMISSION_ERROR',
+          expectedText: 'Remote provider "leetcode" rejected the submission.',
+        },
+      ]) {
+        submitSpy.mockClear();
+        submitSpy.mockRejectedValueOnce(scenario.error);
+        const trustedRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+          submit: { createProviderRegistry: () => registry },
+        });
+        expect(trustedRes.exitCode).toBe(1);
+        expect(submitSpy).toHaveBeenCalledTimes(1);
+        expect(trustedRes.stderr).toContain(`Error [${scenario.expectedCode}]: ${scenario.expectedText}`);
+        expect(trustedRes.stderr).not.toContain('custom-provider');
+        expect(trustedRes.stderr).not.toContain('SECRET_BODY_CODE_999');
+        expect(trustedRes.stderr).not.toContain('secret-value');
+        expect(trustedRes.stderr).not.toContain('Server response contained');
+        expect(trustedRes.stderr).not.toContain('LEETCODE_SESSION=');
+        expect(trustedRes.stdout).toBe('');
+      }
+
+      // 6. RemoteSubmissionOutcomeUnknownError always reconstructs canonical guidance, never retaining arbitrary messages or invalid HTTP status
+      for (const unknownScenario of [
+        {
+          label: 'guidance + submitted code',
+          error: new RemoteSubmissionOutcomeUnknownError(
+            'leetcode',
+            `Check your remote submissions before attempting another submission. ${secretCode}`,
+            504,
+          ),
+          expectedProvider: 'LeetCode',
+          expectedStatusText: 'HTTP 504',
+          forbidden: ['SECRET_BODY_CODE_999'],
+        },
+        {
+          label: 'guidance + session and CSRF credentials',
+          error: new RemoteSubmissionOutcomeUnknownError(
+            'leetcode',
+            `Check your remote submissions before attempting another submission. LEETCODE_SESSION=secret-value csrftoken=${SECRET_CSRF}`,
+            502,
+          ),
+          expectedProvider: 'LeetCode',
+          expectedStatusText: 'HTTP 502',
+          forbidden: ['secret-value', SECRET_CSRF, 'LEETCODE_SESSION='],
+        },
+        {
+          label: 'spoofed providerId + raw response body + invalid HTTP status (999)',
+          error: new RemoteSubmissionOutcomeUnknownError(
+            'custom-judge',
+            '{"raw":"internal_stack_trace_leak"}',
+            999,
+          ),
+          expectedProvider: 'LeetCode',
+          expectedStatusText: undefined,
+          forbidden: ['custom-judge', 'internal_stack_trace_leak', '999', 'HTTP'],
+        },
+        {
+          label: 'invalid non-integer/out-of-range HTTP status (99)',
+          error: new RemoteSubmissionOutcomeUnknownError(
+            'leetcode',
+            `Raw body LEETCODE_SESSION=secret-value ${secretCode}`,
+            99,
+          ),
+          expectedProvider: 'LeetCode',
+          expectedStatusText: undefined,
+          forbidden: ['secret-value', 'SECRET_BODY_CODE_999', 'Raw body', '99', 'HTTP'],
+        },
+      ]) {
+        submitSpy.mockClear();
+        submitSpy.mockRejectedValueOnce(unknownScenario.error);
+        const unknownLeakRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+          submit: { createProviderRegistry: () => registry },
+        });
+        expect(unknownLeakRes.exitCode, unknownScenario.label).toBe(1);
+        expect(submitSpy, unknownScenario.label).toHaveBeenCalledTimes(1);
+        expect(unknownLeakRes.stderr, unknownScenario.label).toContain(
+          'REMOTE_SUBMISSION_OUTCOME_UNKNOWN',
+        );
+        expect(unknownLeakRes.stderr, unknownScenario.label).toContain(
+          unknownScenario.expectedProvider,
+        );
+        expect(unknownLeakRes.stderr, unknownScenario.label).toContain(
+          'Check your remote submissions before attempting another submission.',
+        );
+        if (unknownScenario.expectedStatusText) {
+          expect(unknownLeakRes.stderr, unknownScenario.label).toContain(
+            unknownScenario.expectedStatusText,
+          );
+        }
+        for (const forbidden of unknownScenario.forbidden) {
+          expect(unknownLeakRes.stderr, unknownScenario.label).not.toContain(forbidden);
+        }
+        expect(unknownLeakRes.stdout, unknownScenario.label).toBe('');
+      }
+
+      // 7. Custom provider throwing an error claiming a different providerId ("leetcode") cannot spoof reported provider identity
+      const customWs = await initWorkspace('local', 'java');
+      const customPm = new ProblemManager(customWs, new JsonStorageBackend(customWs));
+      const customAm = new ApproachManager(new JsonStorageBackend(customWs), customPm);
+      const customHydrated = await customPm.hydrateRemoteProblem({
+        provider: 'custom-judge',
+        externalId: 'cj-1',
+        detail: makeRemoteDetail({ id: 1, frontendId: '1', slug: 'two-sum', title: 'Two Sum' }),
+        activate: true,
+      });
+      const customAdded = await customAm.addApproach({
+        problemIdentifier: customHydrated.workspaceId,
+        name: 'optimal',
+        language: 'java',
+        activate: true,
+      });
+      await writeFile(customAdded.solutionFilePath, 'class Solution { int x = 1; }\n', 'utf8');
+
+      const spoofSpy = vi.fn<SubmissionProvider['submitSolution']>();
+      const customJudgeRegistry = new ProviderRegistry();
+      customJudgeRegistry.register({
+        problem: {
+          id: 'custom-judge',
+          displayName: 'Custom Judge',
+          capabilities: {
+            remoteSearch: false,
+            dailyChallenge: false,
+            authentication: false,
+            submission: true,
+          },
+          searchProblems: async () => [],
+          getProblem: async () => makeRemoteDetail(),
+        },
+        submission: { submitSolution: spoofSpy },
+      });
+
+      for (const spoofedScenario of [
+        {
+          error: new RemoteSubmissionError('leetcode', 'spoofed'),
+          expectedCode: 'REMOTE_SUBMISSION_ERROR',
+          expectedText: 'Remote provider "custom-judge" rejected the submission.',
+        },
+        {
+          error: new RemoteProviderUnavailableError('leetcode', 'spoofed', 502),
+          expectedCode: 'REMOTE_PROVIDER_UNAVAILABLE',
+          expectedText: 'Remote provider "custom-judge" is currently unavailable (HTTP 502).',
+        },
+        {
+          error: new RemoteSubmissionOutcomeUnknownError('leetcode', 'spoofed', 504),
+          expectedCode: 'REMOTE_SUBMISSION_OUTCOME_UNKNOWN',
+          expectedText:
+            'Submission outcome unknown: the submission may have reached custom-judge (HTTP 504). Check your remote submissions before attempting another submission.',
+        },
+      ]) {
+        spoofSpy.mockClear();
+        spoofSpy.mockRejectedValueOnce(spoofedScenario.error);
+        const spoofRes = await invokeSubmitCli(
+          ['-w', customWs, 'submit', '--provider', 'custom-judge'],
+          { submit: { createProviderRegistry: () => customJudgeRegistry } },
+        );
+        expect(spoofRes.exitCode).toBe(1);
+        expect(spoofSpy).toHaveBeenCalledTimes(1);
+        expect(spoofRes.stderr).toContain(`Error [${spoofedScenario.expectedCode}]: ${spoofedScenario.expectedText}`);
+        expect(spoofRes.stderr.toLowerCase()).not.toContain('leetcode');
+        expect(spoofRes.stdout).toBe('');
+      }
+    });
+
+    it('rejects local provider before consulting a custom registry that omits local', async () => {
+      const setup = await setupHydratedWorkspace({ defaultProvider: 'local' });
+      const customSubmitSpy = vi.fn<SubmissionProvider['submitSolution']>(async () => ({
+        submissionId: 'cg-100',
+        status: 'pending',
+      }));
+      const registryWithoutLocal = new ProviderRegistry();
+      registryWithoutLocal.register({
+        problem: {
+          id: 'custom-judge',
+          displayName: 'Custom Judge',
+          capabilities: {
+            remoteSearch: false,
+            dailyChallenge: false,
+            authentication: false,
+            submission: true,
+          },
+          searchProblems: async () => [],
+          getProblem: async () => makeRemoteDetail(),
+        },
+        submission: { submitSolution: customSubmitSpy },
+      });
+      const getSubmissionSpy = vi.spyOn(registryWithoutLocal, 'getSubmissionProvider');
+
+      // Local rejected before registry.getSubmissionProvider()
+      const localRes = await invokeSubmitCli(['-w', setup.ws, 'submit', '--provider', 'local'], {
+        submit: { createProviderRegistry: () => registryWithoutLocal },
+      });
+      expect(localRes.exitCode).toBe(1);
+      expect(localRes.stderr).toContain('PROVIDER_CAPABILITY_UNSUPPORTED');
+      expect(getSubmissionSpy).not.toHaveBeenCalled();
+
+      // Unknown provider still rejects with PROVIDER_NOT_FOUND
+      const missingRes = await invokeSubmitCli(
+        ['-w', setup.ws, 'submit', '--provider', 'missing-provider'],
+        { submit: { createProviderRegistry: () => registryWithoutLocal } },
+      );
+      expect(missingRes.exitCode).toBe(1);
+      expect(missingRes.stderr).toContain('PROVIDER_NOT_FOUND');
+    });
+
+    it('supports leetcode:<externalId>, unqualified slug, mixed-case/padded --provider, receipt detail, and rejects ambiguity/corruption/uninitialized', async () => {
+      const secretCode = 'class Solution { int sentinel = 42; /* ECHO_SECRET_CODE_888 */ }\n';
+      const setup = await setupHydratedWorkspace({
+        defaultProvider: 'local',
+        externalId: '2900',
+        frontendId: '170',
+        slug: 'two-sum',
+        title: 'Two Sum',
+        javaCode: secretCode,
+      });
+
+      const submitSpy = vi.fn<SubmissionProvider['submitSolution']>(async () => ({
+        submissionId: '900111',
+        status: 'pending',
+        detail: 'Queued in worker pool A',
+      }));
+      const registry = new ProviderRegistry();
+      registry.register({
+        problem: {
+          id: 'leetcode',
+          displayName: 'LeetCode',
+          capabilities: {
+            remoteSearch: true,
+            dailyChallenge: false,
+            authentication: true,
+            submission: true,
+          },
+          searchProblems: async () => [],
+          getProblem: async () => makeRemoteDetail(),
+        },
+        auth: {
+          isAuthenticated: async () => true,
+          loginInteractive: async () => {},
+          logout: async () => {},
+        },
+        submission: { submitSolution: submitSpy },
+      });
+
+      // 1. Submit by leetcode:<externalId> + mixed-case/padded --provider; unsafe receipt.detail is omitted
+      const byExternalId = await invokeSubmitCli(
+        ['-w', setup.ws, 'submit', 'leetcode:2900', '--provider', '  LeetCode  '],
+        { submit: { createProviderRegistry: () => registry } },
+      );
+      expect(byExternalId.exitCode).toBe(0);
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+      expect(submitSpy.mock.calls[0]![0].problem).toEqual({
+        externalId: '2900',
+        slug: 'two-sum',
+      });
+      expect(byExternalId.stdout).toContain('Provider:     leetcode');
+      expect(byExternalId.stdout).toContain('Problem:      170 - Two Sum');
+      expect(byExternalId.stdout).toContain('Submission:   900111');
+      expect(byExternalId.stdout).toContain('Status:       Pending');
+      expect(byExternalId.stdout).not.toContain('Queued in worker pool A');
+      expect(byExternalId.stdout).not.toContain('Details:');
+
+      // 1b. Provider receipt detail containing submitted code or credential-like text is never printed
+      submitSpy.mockResolvedValueOnce({
+        submissionId: '900112',
+        status: 'pending',
+        detail: `Echoed code: ${secretCode}`,
+      });
+      const detailWithCodeRes = await invokeSubmitCli(
+        ['-w', setup.ws, 'submit', 'leetcode:2900', '--provider', 'leetcode'],
+        { submit: { createProviderRegistry: () => registry } },
+      );
+      expect(detailWithCodeRes.exitCode).toBe(0);
+      expect(detailWithCodeRes.stdout).toContain('Submission:   900112');
+      expect(detailWithCodeRes.stdout).toContain('Status:       Pending');
+      expect(detailWithCodeRes.stdout).toContain('Submission was sent successfully.');
+      expect(detailWithCodeRes.stdout).not.toContain('ECHO_SECRET_CODE_888');
+      expect(detailWithCodeRes.stdout).not.toContain('Echoed code:');
+      expect(detailWithCodeRes.stdout).not.toContain('Details:');
+
+      submitSpy.mockResolvedValueOnce({
+        submissionId: '900113',
+        status: 'pending',
+        detail: `LEETCODE_SESSION=secret-value csrftoken=${SECRET_CSRF}`,
+      });
+      const detailWithCredRes = await invokeSubmitCli(
+        ['-w', setup.ws, 'submit', 'leetcode:2900', '--provider', 'leetcode'],
+        { submit: { createProviderRegistry: () => registry } },
+      );
+      expect(detailWithCredRes.exitCode).toBe(0);
+      expect(detailWithCredRes.stdout).toContain('Submission:   900113');
+      expect(detailWithCredRes.stdout).toContain('Status:       Pending');
+      expect(detailWithCredRes.stdout).toContain('Submission was sent successfully.');
+      expect(detailWithCredRes.stdout).not.toContain('secret-value');
+      expect(detailWithCredRes.stdout).not.toContain(SECRET_CSRF);
+      expect(detailWithCredRes.stdout).not.toContain('LEETCODE_SESSION=');
+      expect(detailWithCredRes.stdout).not.toContain('Details:');
+
+      // 2. Submit by unqualified slug ("two-sum")
+      submitSpy.mockClear();
+      const bySlug = await invokeSubmitCli(
+        ['-w', setup.ws, 'submit', 'two-sum', '--provider', 'leetcode'],
+        { submit: { createProviderRegistry: () => registry } },
+      );
+      expect(bySlug.exitCode).toBe(0);
+      expect(submitSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Ambiguous slug when local and leetcode problems share "two-sum" -> AMBIGUOUS_PROBLEM
+      const pm = new ProblemManager(setup.ws, setup.storage);
+      await pm.pickProblem({ id: 3, title: 'Two Sum Local', slug: 'two-sum' });
+      submitSpy.mockClear();
+      const ambiguousRes = await invokeSubmitCli(
+        ['-w', setup.ws, 'submit', 'two-sum', '--provider', 'leetcode'],
+        { submit: { createProviderRegistry: () => registry } },
+      );
+      expect(ambiguousRes.exitCode).toBe(1);
+      expect(ambiguousRes.stderr).toContain('AMBIGUOUS_PROBLEM');
+      expect(submitSpy).not.toHaveBeenCalled();
+
+      // 4. End-to-end CLI redaction when simulated LeetCode server error echoes submitted code
+      const store = new FakeCredentialStore();
+      seedCredentials(store);
+      const echoFetch = vi.fn<FetchLike>(async () =>
+        new Response(
+          JSON.stringify({
+            error: `Compile preview rejected: ${secretCode} cookie=${SECRET_SESSION}`,
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+      const echoErrRes = await invokeSubmitCli(
+        ['-w', setup.ws, 'submit', 'leetcode:2900', '--provider', 'leetcode'],
+        {
+          submit: {
+            fetch: echoFetch,
+            createAuthService: () => new LeetCodeAuthService({ credentialStore: store }),
+          },
+        },
+      );
+      expect(echoErrRes.exitCode).toBe(1);
+      expect(echoErrRes.stderr).toContain('REMOTE_SUBMISSION_ERROR');
+      expect(echoErrRes.stderr).not.toContain('ECHO_SECRET_CODE_888');
+      expect(echoErrRes.stderr).not.toContain(SECRET_SESSION);
+      expect(echoErrRes.stdout).toBe('');
+
+      // 5. Corrupted workspace problem.json -> STORAGE_CORRUPTION before provider/network
+      await writeFile(path.join(setup.problemDir, PROBLEM_FILE_NAME), '{invalid json', 'utf8');
+      const corruptRes = await invokeSubmitCli(
+        ['-w', setup.ws, 'submit', 'leetcode:2900', '--provider', 'leetcode'],
+        { submit: { createProviderRegistry: () => registry } },
+      );
+      expect(corruptRes.exitCode).toBe(1);
+      expect(corruptRes.stderr).toContain('STORAGE_CORRUPTION');
+      expect(submitSpy).not.toHaveBeenCalled();
+
+      // 6. Uninitialized workspace with explicit --provider leetcode -> WORKSPACE_NOT_INITIALIZED
+      const emptyDir = await makeTempDir('leetx-uninit-');
+      const uninitFetch = vi.fn<FetchLike>();
+      const uninitRes = await invokeSubmitCli(
+        ['-w', emptyDir, 'submit', '--provider', 'leetcode'],
+        { submit: { fetch: uninitFetch } },
+      );
+      expect(uninitRes.exitCode).toBe(1);
+      expect(uninitRes.stderr).toContain('WORKSPACE_NOT_INITIALIZED');
+      expect(uninitFetch).not.toHaveBeenCalled();
+    });
+
+    it('validates receipt.submissionId before printing and rejects control characters, ANSI escapes, empty, or overlong IDs without retry', async () => {
+      const setup = await setupHydratedWorkspace({
+        defaultProvider: 'leetcode',
+        javaCode: 'class Solution { int ok = 1; }\n',
+      });
+
+      const submitSpy = vi.fn<SubmissionProvider['submitSolution']>();
+      const registry = new ProviderRegistry();
+      registry.register({
+        problem: {
+          id: 'leetcode',
+          displayName: 'LeetCode',
+          capabilities: {
+            remoteSearch: true,
+            dailyChallenge: false,
+            authentication: true,
+            submission: true,
+          },
+          searchProblems: async () => [],
+          getProblem: async () => makeRemoteDetail(),
+        },
+        auth: {
+          isAuthenticated: async () => true,
+          loginInteractive: async () => {},
+          logout: async () => {},
+        },
+        submission: { submitSolution: submitSpy },
+      });
+
+      // 1. Valid numeric, non-numeric, and 128-char boundary submission IDs are preserved verbatim
+      const maxLenId = 's'.repeat(128);
+      for (const validId of ['2107390108', 'sub_abc-123:xyz', maxLenId]) {
+        submitSpy.mockClear();
+        submitSpy.mockResolvedValueOnce({
+          submissionId: validId,
+          status: 'pending',
+        });
+        const okRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+          submit: { createProviderRegistry: () => registry },
+        });
+        expect(okRes.exitCode).toBe(0);
+        expect(submitSpy).toHaveBeenCalledTimes(1);
+        expect(okRes.stdout).toContain(`Submission:   ${validId}`);
+        expect(okRes.stdout).toContain('Status:       Pending');
+        expect(okRes.stdout).toContain('Submission was sent successfully.');
+        expect(okRes.stderr).toBe('');
+      }
+
+      // 2. Invalid/unsafe submission IDs fail before printing any receipt fields or success message
+      //    and warn that the submission may have reached the selected provider
+      const invalidCases = [
+        { label: 'empty string', id: '', needle: undefined },
+        { label: 'whitespace-only', id: '   ', needle: undefined },
+        { label: 'leading space', id: ' 998877', needle: '998877' },
+        { label: 'trailing space', id: '998877 ', needle: '998877' },
+        { label: 'newline injection', id: '123\nInjected: fake', needle: 'Injected: fake' },
+        { label: 'carriage return injection', id: '123\rOverwrite', needle: 'Overwrite' },
+        { label: 'tab character', id: '123\tTabbed', needle: 'Tabbed' },
+        { label: 'ANSI ESC sequence', id: '\x1b[31mSPOOFED_ID\x1b[0m', needle: 'SPOOFED_ID' },
+        { label: '8-bit CSI escape', id: '\x9b31mCSI_SPOOF', needle: 'CSI_SPOOF' },
+        { label: 'overlong > 128 chars', id: `OVERLONG_${'z'.repeat(125)}`, needle: 'OVERLONG_' },
+      ];
+
+      for (const testCase of invalidCases) {
+        submitSpy.mockClear();
+        submitSpy.mockResolvedValueOnce({
+          submissionId: testCase.id,
+          status: 'pending',
+          detail: 'UNTRUSTED_RECEIPT_DETAIL_SECRET',
+        });
+        const badRes = await invokeSubmitCli(['-w', setup.ws, 'submit'], {
+          submit: { createProviderRegistry: () => registry },
+        });
+        expect(badRes.exitCode, testCase.label).toBe(1);
+        expect(submitSpy, testCase.label).toHaveBeenCalledTimes(1);
+        expect(badRes.stderr, testCase.label).toContain('INVALID_SUBMISSION_RECEIPT');
+        expect(badRes.stderr, testCase.label).toContain('Provider "leetcode"');
+        expect(badRes.stderr, testCase.label).toContain(
+          'the submission may have reached LeetCode. Check your remote submissions before attempting another submission.',
+        );
+        expect(badRes.stdout, testCase.label).toBe('');
+        expect(badRes.stdout, testCase.label).not.toContain('Submission was sent successfully');
+        expect(badRes.stderr, testCase.label).not.toContain('Submission was sent successfully');
+        expect(badRes.stdout, testCase.label).not.toContain('UNTRUSTED_RECEIPT_DETAIL_SECRET');
+        expect(badRes.stderr, testCase.label).not.toContain('UNTRUSTED_RECEIPT_DETAIL_SECRET');
+        if (testCase.id.length > 0) {
+          expect(badRes.stdout, testCase.label).not.toContain(testCase.id);
+          expect(badRes.stderr, testCase.label).not.toContain(testCase.id);
+        }
+        if (testCase.needle) {
+          expect(badRes.stdout, testCase.label).not.toContain(testCase.needle);
+          expect(badRes.stderr, testCase.label).not.toContain(testCase.needle);
+        }
+      }
+
+      // 3. Authoritative selected provider ID is used in invalid-receipt warnings for non-LeetCode providers
+      const customWs = await initWorkspace('local', 'java');
+      const customPm = new ProblemManager(customWs, new JsonStorageBackend(customWs));
+      const customAm = new ApproachManager(new JsonStorageBackend(customWs), customPm);
+      const customHydrated = await customPm.hydrateRemoteProblem({
+        provider: 'custom-judge',
+        externalId: 'cj-2',
+        detail: makeRemoteDetail({ id: 2, frontendId: '2', slug: 'two-sum', title: 'Two Sum' }),
+        activate: true,
+      });
+      const customAdded = await customAm.addApproach({
+        problemIdentifier: customHydrated.workspaceId,
+        name: 'optimal',
+        language: 'java',
+        activate: true,
+      });
+      await writeFile(customAdded.solutionFilePath, 'class Solution { int x = 1; }\n', 'utf8');
+
+      const customSpy = vi.fn<SubmissionProvider['submitSolution']>(async () => ({
+        submissionId: ' 42 ',
+        status: 'pending',
+      }));
+      const customRegistry = new ProviderRegistry();
+      customRegistry.register({
+        problem: {
+          id: 'custom-judge',
+          displayName: 'Custom Judge',
+          capabilities: {
+            remoteSearch: false,
+            dailyChallenge: false,
+            authentication: false,
+            submission: true,
+          },
+          searchProblems: async () => [],
+          getProblem: async () => makeRemoteDetail(),
+        },
+        submission: { submitSolution: customSpy },
+      });
+
+      const customBadRes = await invokeSubmitCli(
+        ['-w', customWs, 'submit', '--provider', 'custom-judge'],
+        { submit: { createProviderRegistry: () => customRegistry } },
+      );
+      expect(customBadRes.exitCode).toBe(1);
+      expect(customSpy).toHaveBeenCalledTimes(1);
+      expect(customBadRes.stderr).toContain('INVALID_SUBMISSION_RECEIPT');
+      expect(customBadRes.stderr).toContain(
+        'Provider "custom-judge" returned a submission ID with leading or trailing whitespace; the submission may have reached custom-judge. Check your remote submissions before attempting another submission.',
+      );
+      expect(customBadRes.stderr.toLowerCase()).not.toContain('leetcode');
+      expect(customBadRes.stdout).toBe('');
     });
   });
 });

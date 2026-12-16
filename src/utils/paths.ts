@@ -7,10 +7,11 @@ import {
   LEETX_DIR_NAME,
   STATE_FILE_NAME,
 } from '../config/defaults.js';
-import { InvalidIdentifierError } from '../core/errors.js';
+import { InvalidIdentifierError, LeetxError } from '../core/errors.js';
 
 const CANONICAL_APPROACH_NAME_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SAFE_RAW_APPROACH_INPUT_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9 _-]*[a-zA-Z0-9]$|^[a-zA-Z0-9]$/;
+const SAFE_ENTRY_FILE_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
 export function getLeetxDir(workspaceRoot: string): string {
   return path.join(workspaceRoot, LEETX_DIR_NAME);
@@ -219,4 +220,72 @@ export function resolveApproachLanguageDir(
 
 export function resolveSubmissionLanguageDir(submissionsDir: string, languageId: string): string {
   return path.join(submissionsDir, languageId);
+}
+
+/**
+ * Validates that a solution entry filename is a single safe filename inside a language
+ * directory. Rejects empty strings, leading/trailing whitespace, control characters,
+ * null bytes, path separators, traversal segments, drive prefixes, and absolute paths
+ * without silently normalizing malicious input.
+ */
+export function validateEntryFileName(rawEntryFile: string): string {
+  if (typeof rawEntryFile !== 'string' || rawEntryFile.length === 0) {
+    throw new LeetxError('UNSAFE_PATH', 'Solution entryFile cannot be empty.');
+  }
+  if (rawEntryFile !== rawEntryFile.trim()) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Solution entryFile "${rawEntryFile}" must not have leading or trailing whitespace.`,
+    );
+  }
+  if (/[\x00-\x1f\x7f]/.test(rawEntryFile)) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      'Solution entryFile contains invalid control or null characters.',
+    );
+  }
+  if (rawEntryFile.includes('/') || rawEntryFile.includes('\\')) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Solution entryFile "${rawEntryFile}" must be a single filename without path separators.`,
+    );
+  }
+  if (rawEntryFile === '.' || rawEntryFile === '..' || rawEntryFile.includes('..')) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Solution entryFile "${rawEntryFile}" must not contain traversal segments.`,
+    );
+  }
+  if (
+    path.isAbsolute(rawEntryFile) ||
+    path.posix.isAbsolute(rawEntryFile) ||
+    path.win32.isAbsolute(rawEntryFile) ||
+    rawEntryFile.includes(':')
+  ) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Solution entryFile "${rawEntryFile}" must be a relative filename, not an absolute path.`,
+    );
+  }
+  if (
+    path.basename(rawEntryFile) !== rawEntryFile ||
+    path.posix.basename(rawEntryFile) !== rawEntryFile ||
+    path.win32.basename(rawEntryFile) !== rawEntryFile ||
+    !SAFE_ENTRY_FILE_REGEX.test(rawEntryFile)
+  ) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Solution entryFile "${rawEntryFile}" is not a valid filename.`,
+    );
+  }
+  return rawEntryFile;
+}
+
+export function isValidEntryFileName(rawEntryFile: string): boolean {
+  try {
+    validateEntryFileName(rawEntryFile);
+    return true;
+  } catch {
+    return false;
+  }
 }

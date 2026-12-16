@@ -12,6 +12,7 @@ import {
   resolveProblemSubdirs,
   slugify,
   validateApproachName,
+  validateEntryFileName,
   validateProblemSlugInput,
 } from '../../src/utils/paths.js';
 
@@ -67,6 +68,47 @@ describe('path helpers', () => {
     ];
     for (const bad of invalidInputs) {
       expect(() => validateApproachName(bad)).toThrow(InvalidIdentifierError);
+    }
+  });
+
+  it('validates entryFile strictly as a single filename without normalization', () => {
+    expect(validateEntryFileName('Solution.java')).toBe('Solution.java');
+    expect(validateEntryFileName('solution.py')).toBe('solution.py');
+    expect(validateEntryFileName('my_sol-2.cpp')).toBe('my_sol-2.cpp');
+
+    const invalidEntryFiles = [
+      '',
+      '   ',
+      ' Solution.java',
+      'Solution.java ',
+      '.',
+      '..',
+      '.hidden',
+      '../Solution.java',
+      '..\\Solution.java',
+      'foo..bar',
+      'sub/Solution.java',
+      'sub\\Solution.java',
+      '/etc/passwd',
+      '\\Windows\\System32\\cmd.exe',
+      'C:Solution.java',
+      'C:\\Solution.java',
+      'Solution\0.java',
+      'Solution\n.java',
+    ];
+    for (const bad of invalidEntryFiles) {
+      expect(() => validateEntryFileName(bad)).toThrow();
+      expect(() =>
+        ApproachMetadataSchema.parse({
+          name: 'hashmap',
+          displayName: 'Hash Map',
+          languages: {
+            java: { entryFile: bad, status: 'stub' },
+          },
+          createdAt: '2026-12-07T12:00:00.000Z',
+          updatedAt: '2026-12-07T12:00:00.000Z',
+        }),
+      ).toThrow();
     }
   });
 

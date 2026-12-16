@@ -1,14 +1,24 @@
-import { readFile as fsReadFile } from 'node:fs/promises';
+import path from 'node:path';
 import chalk from 'chalk';
 import type { Command } from 'commander';
 import type { ProblemMetadata } from '../../config/schema.js';
 import type { ApproachManager } from '../../core/approach-manager.js';
 import {
+  AuthenticationRequiredError,
   ConflictError,
+  InvalidCredentialsError,
   InvalidIdentifierError,
+  KeychainUnavailableError,
   LeetxError,
   ProviderCapabilityError,
+  ProviderConfigurationError,
+  RemoteChallengeError,
+  RemoteProviderUnavailableError,
+  RemoteRateLimitError,
+  RemoteSubmissionError,
   RemoteSubmissionOutcomeUnknownError,
+  SessionExpiredError,
+  UnsupportedLanguageError,
 } from '../../core/errors.js';
 import { validateLeetCodeSlugInput } from '../../providers/leetcode/leetcode-graphql-queries.js';
 import { validateLeetCodeQuestionId } from '../../providers/leetcode/leetcode-submission-client.js';
@@ -17,6 +27,7 @@ import type {
   SubmissionReceipt,
   SubmissionRequest,
 } from '../../providers/provider.interface.js';
+import { readRegularFileSafely } from '../../storage/atomic-fs.js';
 import { createCliContext } from '../context.js';
 import {
   createCliProviderRegistryGetter,
@@ -26,6 +37,8 @@ import {
 } from '../provider-resolution.js';
 
 const CANONICAL_SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const MAX_SUBMISSION_ID_LENGTH = 128;
+const UNSAFE_TERMINAL_CONTROL_REGEX = /[\x00-\x1f\x7f-\x9f]/;
 
 export type SubmitApproachResolver = Pick<ApproachManager, 'resolveSolutionFile'>;
 
@@ -143,21 +156,178 @@ function formatSubmissionStatus(status: RemoteSubmissionStatus): string {
   }
 }
 
-function enrichOutcomeUnknownError(
+function validateSafeHttpStatus(rawStatus: unknown): number | undefined {
+  if (
+    typeof rawStatus === 'number' &&
+    Number.isInteger(rawStatus) &&
+    rawStatus >= 100 &&
+    rawStatus <= 599
+  ) {
+    return rawStatus;
+  }
+  return undefined;
+}
+
+function extractSafeDiagnosticTag(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  const errName = (error as { name?: unknown }).name;
+  if (typeof errName === 'string' && /^[a-zA-Z0-9_]{1,40}$/.test(errName)) {
+    parts.push(errName);
+  }
+  const errno = (error as { code?: unknown }).code;
+  if (typeof errno === 'string' && /^[A-Z0-9_]{1,32}$/.test(errno)) {
+    parts.push(`code=${errno}`);
+  }
+  const rawStatus =
+    (error as { httpStatus?: unknown; status?: unknown }).httpStatus ??
+    (error as { status?: unknown }).status;
+  const safeStatus = validateSafeHttpStatus(rawStatus);
+  if (safeStatus !== undefined) {
+    parts.push(`status=${safeStatus}`);
+  }
+  return parts.length > 0 ? parts.join(', ') : undefined;
+}
+
+function sanitizeUnexpectedFileReadError(error: unknown, filePath: string): LeetxError {
+  const tag = extractSafeDiagnosticTag(error);
+  const fileName = path.basename(filePath) || 'solution';
+  const detail = tag ? ` (${tag})` : '';
+  return new LeetxError(
+    'SUBMISSION_FILE_READ_ERROR',
+    `Failed to read solution file "${fileName}"${detail}.`,
+  );
+}
+
+function sanitizeUnexpectedSubmissionError(error: unknown, providerId: string): LeetxError {
+  const tag = extractSafeDiagnosticTag(error);
+  const detail = tag ? ` (${tag})` : '';
+  return new LeetxError(
+    'SUBMISSION_FAILED',
+    `Submission to provider "${providerId}" failed unexpectedly${detail}. Details were omitted to protect sensitive data.`,
+  );
+}
+
+function buildCanonicalOutcomeUnknownError(
   error: RemoteSubmissionOutcomeUnknownError,
+  authoritativeProviderId: string,
 ): RemoteSubmissionOutcomeUnknownError {
-  const detail = error.message.trim();
-  const providerLabel = error.providerId === 'leetcode' ? 'LeetCode' : error.providerId;
-  const lower = detail.toLowerCase();
-  const hasGuidance =
-    lower.includes('check your remote submissions') &&
-    (lower.includes('before attempting') || lower.includes('resubmit'));
+  const safeHttpStatus = validateSafeHttpStatus(error.httpStatus);
+  const providerLabel =
+    authoritativeProviderId === 'leetcode' ? 'LeetCode' : authoritativeProviderId;
+  const statusTag = safeHttpStatus !== undefined ? ` (HTTP ${safeHttpStatus})` : '';
 
-  const message = hasGuidance
-    ? `Submission outcome unknown: ${detail}`
-    : `Submission outcome unknown: the submission may have reached ${providerLabel}. Check your remote submissions before attempting another submission.${detail.length > 0 ? ` (${detail})` : ''}`;
+  const message =
+    `Submission outcome unknown: the submission may have reached ${providerLabel}${statusTag}. ` +
+    'Check your remote submissions before attempting another submission.';
 
-  return new RemoteSubmissionOutcomeUnknownError(error.providerId, message, error.httpStatus);
+  return new RemoteSubmissionOutcomeUnknownError(
+    authoritativeProviderId,
+    message,
+    safeHttpStatus,
+  );
+}
+
+function reconstructSafeSubmissionError(
+  error: unknown,
+  authoritativeProviderId: string,
+  resolvedLanguageId: string,
+): LeetxError {
+  if (error instanceof RemoteSubmissionOutcomeUnknownError) {
+    return buildCanonicalOutcomeUnknownError(error, authoritativeProviderId);
+  }
+
+  const rawHttpStatus =
+    typeof error === 'object' && error !== null
+      ? (error as { httpStatus?: unknown }).httpStatus
+      : undefined;
+  const safeHttpStatus = validateSafeHttpStatus(rawHttpStatus);
+
+  if (error instanceof RemoteChallengeError) {
+    return new RemoteChallengeError(authoritativeProviderId, undefined, safeHttpStatus);
+  }
+  if (error instanceof RemoteRateLimitError) {
+    return new RemoteRateLimitError(authoritativeProviderId, undefined, safeHttpStatus ?? 429);
+  }
+  if (error instanceof RemoteProviderUnavailableError) {
+    const statusTag = safeHttpStatus !== undefined ? ` (HTTP ${safeHttpStatus})` : '';
+    return new RemoteProviderUnavailableError(
+      authoritativeProviderId,
+      `Remote provider "${authoritativeProviderId}" is currently unavailable${statusTag}.`,
+      safeHttpStatus,
+    );
+  }
+  if (error instanceof RemoteSubmissionError) {
+    return new RemoteSubmissionError(authoritativeProviderId);
+  }
+  if (error instanceof AuthenticationRequiredError) {
+    return new AuthenticationRequiredError();
+  }
+  if (error instanceof InvalidCredentialsError) {
+    return new InvalidCredentialsError();
+  }
+  if (error instanceof SessionExpiredError) {
+    return new SessionExpiredError();
+  }
+  if (error instanceof KeychainUnavailableError) {
+    return new KeychainUnavailableError('read');
+  }
+  if (error instanceof UnsupportedLanguageError) {
+    return new UnsupportedLanguageError(resolvedLanguageId);
+  }
+  if (error instanceof InvalidIdentifierError) {
+    return new InvalidIdentifierError(
+      'submission',
+      authoritativeProviderId,
+      'Rejected by provider validation.',
+    );
+  }
+  if (error instanceof ProviderCapabilityError) {
+    return new ProviderCapabilityError(authoritativeProviderId, 'submission');
+  }
+  if (error instanceof ProviderConfigurationError) {
+    return new ProviderConfigurationError(
+      `Provider "${authoritativeProviderId}" is misconfigured.`,
+      authoritativeProviderId,
+    );
+  }
+
+  return sanitizeUnexpectedSubmissionError(error, authoritativeProviderId);
+}
+
+function createInvalidSubmissionReceiptError(providerId: string, reason: string): LeetxError {
+  const providerLabel = providerId === 'leetcode' ? 'LeetCode' : providerId;
+  return new LeetxError(
+    'INVALID_SUBMISSION_RECEIPT',
+    `Provider "${providerId}" returned ${reason}; the submission may have reached ${providerLabel}. Check your remote submissions before attempting another submission.`,
+  );
+}
+
+function validateSubmissionId(rawId: unknown, providerId: string): string {
+  if (typeof rawId !== 'string' || rawId.length === 0) {
+    throw createInvalidSubmissionReceiptError(providerId, 'an empty or invalid submission ID');
+  }
+  if (rawId !== rawId.trim()) {
+    throw createInvalidSubmissionReceiptError(
+      providerId,
+      'a submission ID with leading or trailing whitespace',
+    );
+  }
+  if (rawId.length > MAX_SUBMISSION_ID_LENGTH) {
+    throw createInvalidSubmissionReceiptError(
+      providerId,
+      `a submission ID exceeding ${MAX_SUBMISSION_ID_LENGTH} characters`,
+    );
+  }
+  if (UNSAFE_TERMINAL_CONTROL_REGEX.test(rawId)) {
+    throw createInvalidSubmissionReceiptError(
+      providerId,
+      'a submission ID containing unsafe control or escape characters',
+    );
+  }
+  return rawId;
 }
 
 function printSubmissionSummary(params: {
@@ -168,17 +338,19 @@ function printSubmissionSummary(params: {
   readonly receipt: SubmissionReceipt;
 }): void {
   const { providerId, problem, approachName, languageId, receipt } = params;
+  if (typeof receipt !== 'object' || receipt === null) {
+    throw createInvalidSubmissionReceiptError(providerId, 'an invalid submission receipt');
+  }
+  const submissionId = validateSubmissionId(receipt.submissionId, providerId);
 
+  console.log('Submitting solution...');
   console.log('');
   console.log(`Provider:     ${providerId}`);
   console.log(`Problem:      ${problem.frontendId} - ${problem.title}`);
   console.log(`Approach:     ${approachName}`);
   console.log(`Language:     ${languageId}`);
-  console.log(`Submission:   ${receipt.submissionId}`);
+  console.log(`Submission:   ${submissionId}`);
   console.log(`Status:       ${formatSubmissionStatus(receipt.status)}`);
-  if (receipt.detail) {
-    console.log(`Details:      ${receipt.detail}`);
-  }
   console.log('');
 
   if (receipt.status === 'pending' || receipt.status === 'processing') {
@@ -209,7 +381,11 @@ export function registerSubmitCommand(
     deps.createApproachManager?.(workspaceRoot) ?? createCliContext(workspaceRoot).approachManager;
   const getAuth = createLazyLeetCodeAuthGetter(deps);
   const getRegistry = createCliProviderRegistryGetter(deps, getAuth);
-  const readSolutionFile = deps.readFile ?? ((filePath: string) => fsReadFile(filePath, 'utf8'));
+  const usingInjectedReader = deps.readFile !== undefined;
+  const readSolutionFile =
+    deps.readFile ??
+    ((filePath: string) =>
+      readRegularFileSafely(filePath, { expectedDir: path.dirname(filePath) }));
 
   program
     .command('submit [problem-id]')
@@ -220,12 +396,12 @@ export function registerSubmitCommand(
     .action(async (problemId: string | undefined, options: SubmitCommandOptions, cmd: Command) => {
       const globalOpts = cmd.optsWithGlobals<{ workspace?: string }>();
       const providerId = await resolveSelectedProvider(options.provider, globalOpts.workspace, deps);
-      const registry = getRegistry();
-      const submissionProvider = registry.getSubmissionProvider(providerId);
-
       if (providerId === 'local') {
         throw new ProviderCapabilityError('local', 'submission');
       }
+
+      const registry = getRegistry();
+      const submissionProvider = registry.getSubmissionProvider(providerId);
 
       const approachManager = getApproachManager(globalOpts.workspace);
       const resolved = await approachManager.resolveSolutionFile({
@@ -236,7 +412,21 @@ export function registerSubmitCommand(
       });
 
       const remoteProblem = validateSubmissionProblemMetadata(resolved.problem, providerId);
-      const code = await readSolutionFile(resolved.filePath);
+      let code: string;
+      try {
+        code = await readSolutionFile(resolved.filePath);
+      } catch (error) {
+        if (
+          !usingInjectedReader &&
+          error instanceof LeetxError &&
+          error.constructor === LeetxError &&
+          error.code === 'UNSAFE_PATH'
+        ) {
+          throw error;
+        }
+        throw sanitizeUnexpectedFileReadError(error, resolved.filePath);
+      }
+
       if (code.trim().length === 0) {
         throw new LeetxError(
           'INVALID_SUBMISSION_REQUEST',
@@ -253,16 +443,11 @@ export function registerSubmitCommand(
         code,
       };
 
-      console.log('Submitting solution...');
-
       let receipt: SubmissionReceipt;
       try {
         receipt = await submissionProvider.submitSolution(request);
       } catch (error) {
-        if (error instanceof RemoteSubmissionOutcomeUnknownError) {
-          throw enrichOutcomeUnknownError(error);
-        }
-        throw error;
+        throw reconstructSafeSubmissionError(error, providerId, resolved.language.id);
       }
 
       printSubmissionSummary({

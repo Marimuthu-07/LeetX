@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -58,6 +58,12 @@ describe('leetx submit CLI subprocess integration (offline non-TTY)', () => {
     expect(emptySubmit.stderr).toContain('PROVIDER_CAPABILITY_UNSUPPORTED');
     expect(await readdir(ws)).toEqual([]);
 
+    // Outside a workspace with explicit --provider leetcode -> WORKSPACE_NOT_INITIALIZED offline
+    const uninitLeetCode = await runCliSubprocess(['submit', '--provider', 'leetcode'], ws);
+    expect(uninitLeetCode.exitCode).toBe(1);
+    expect(uninitLeetCode.stderr).toContain('WORKSPACE_NOT_INITIALIZED');
+    expect(await readdir(ws)).toEqual([]);
+
     // Initialize workspace, pick a local problem, add approach
     expect(
       (await runCliSubprocess(['init', '--yes', '--name', 'SubmitIntWS', '--lang', 'java'], ws))
@@ -110,5 +116,47 @@ describe('leetx submit CLI subprocess integration (offline non-TTY)', () => {
     const solutionContent = await readFile(solutionPath, 'utf8');
     expect(solutionContent.length).toBeGreaterThan(0);
     expect(await readFile(statePath, 'utf8')).toBe(stateBefore);
+
+    // On a LeetCode-sourced problem, empty/symlink/tampered-entryFile fail offline before keyring or network
+    const problemJsonPath = path.join(ws, 'problems', '0001-two-sum', 'problem.json');
+    const problemMeta = JSON.parse(await readFile(problemJsonPath, 'utf8')) as {
+      source: { provider: string; externalId?: string };
+    };
+    problemMeta.source = { provider: 'leetcode', externalId: '1' };
+    await writeFile(problemJsonPath, JSON.stringify(problemMeta, null, 2), 'utf8');
+
+    await writeFile(solutionPath, '   \n\t ', 'utf8');
+    const emptyCodeRes = await runCliSubprocess(['submit', '1', '--provider', 'leetcode'], ws);
+    expect(emptyCodeRes.exitCode).toBe(1);
+    expect(emptyCodeRes.stderr).toContain('INVALID_SUBMISSION_REQUEST');
+    expect(emptyCodeRes.stdout).toBe('');
+
+    const outsideSecret = path.join(ws, 'outside.txt');
+    await writeFile(outsideSecret, 'SECRET_FILE_CONTENT', 'utf8');
+    await unlink(solutionPath);
+    await symlink(outsideSecret, solutionPath);
+    const symlinkRes = await runCliSubprocess(['submit', '1', '--provider', 'leetcode'], ws);
+    expect(symlinkRes.exitCode).toBe(1);
+    expect(symlinkRes.stderr).toContain('UNSAFE_PATH');
+    expect(symlinkRes.stderr).not.toContain('SECRET_FILE_CONTENT');
+    expect(symlinkRes.stdout).toBe('');
+
+    const approachJsonPath = path.join(
+      ws,
+      'problems',
+      '0001-two-sum',
+      'approaches',
+      'optimal',
+      'approach.json',
+    );
+    const approachMeta = JSON.parse(await readFile(approachJsonPath, 'utf8')) as {
+      languages: Record<string, { entryFile: string }>;
+    };
+    approachMeta.languages['java']!.entryFile = '../outside.txt';
+    await writeFile(approachJsonPath, JSON.stringify(approachMeta, null, 2), 'utf8');
+    const traversalRes = await runCliSubprocess(['submit', '1', '--provider', 'leetcode'], ws);
+    expect(traversalRes.exitCode).toBe(1);
+    expect(traversalRes.stderr).toContain('STORAGE_CORRUPTION');
+    expect(traversalRes.stdout).toBe('');
   });
 });
