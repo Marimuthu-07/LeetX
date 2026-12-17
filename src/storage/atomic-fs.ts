@@ -8,6 +8,7 @@ import {
   readFile,
   realpath,
   rename,
+  stat,
   unlink,
   writeFile,
 } from 'node:fs/promises';
@@ -405,8 +406,11 @@ export async function readValidatedJson<T>(
 ): Promise<T> {
   let raw: string;
   try {
-    raw = await readFile(filePath, 'utf8');
+    raw = await readRegularFileSafely(filePath, { expectedDir: path.dirname(filePath) });
   } catch (error) {
+    if (error instanceof LeetxError && error.code === 'UNSAFE_PATH') {
+      throw error;
+    }
     throw new StorageCorruptionError(
       filePath,
       `Failed to read JSON file "${filePath}".`,
@@ -663,4 +667,118 @@ export async function readRegularFileSafely(
   } finally {
     await handle.close();
   }
+}
+
+export async function readOptionalRegularFileSafely(
+  filePath: string,
+  expectedDir: string,
+): Promise<string | null> {
+  const checked = await verifyRegularFileTarget(filePath, expectedDir);
+  if (!checked.exists) {
+    return null;
+  }
+  try {
+    return await readRegularFileSafely(filePath, { expectedDir });
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Validates using `lstat` and `realpath` that `dirPath` is lexically contained within
+ * `expectedBaseDir` and that every traversed path segment under `expectedBaseDir` is a real
+ * directory rather than a symbolic link. Note: pathname checks cannot eliminate external
+ * concurrent filesystem races (TOCTOU) between validation and subsequent operations.
+ */
+export async function verifyContainedDirectory(
+  dirPath: string,
+  expectedBaseDir: string,
+  options?: {
+    readonly allowMissing?: boolean | undefined;
+    readonly allowBaseSymlink?: boolean | undefined;
+  },
+): Promise<{ readonly exists: boolean; readonly realBase: string; readonly realDir?: string }> {
+  const resolvedBase = path.resolve(expectedBaseDir);
+  const resolvedDir = path.resolve(dirPath);
+  const rel = path.relative(resolvedBase, resolvedDir);
+
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Refusing to access directory "${resolvedDir}" outside "${resolvedBase}".`,
+    );
+  }
+
+  let baseStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    baseStat = options?.allowBaseSymlink ? await stat(resolvedBase) : await lstat(resolvedBase);
+  } catch (error) {
+    if (isEnoentError(error) && options?.allowMissing) {
+      return { exists: false, realBase: resolvedBase };
+    }
+    throw error;
+  }
+
+  if (!options?.allowBaseSymlink && baseStat.isSymbolicLink()) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Refusing to access symlinked directory "${resolvedBase}".`,
+    );
+  }
+  if (!baseStat.isDirectory()) {
+    throw new LeetxError(
+      'UNSAFE_PATH',
+      `Expected directory "${resolvedBase}" is not a directory.`,
+    );
+  }
+
+  const realBase = await realpath(resolvedBase);
+  if (rel === '') {
+    return { exists: true, realBase, realDir: realBase };
+  }
+
+  const segments = rel.split(path.sep).filter((segment) => segment.length > 0);
+  let current = resolvedBase;
+  let expectedReal = realBase;
+
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    expectedReal = path.join(expectedReal, segment);
+
+    let segStat: Awaited<ReturnType<typeof lstat>>;
+    try {
+      segStat = await lstat(current);
+    } catch (error) {
+      if (isEnoentError(error) && options?.allowMissing) {
+        return { exists: false, realBase };
+      }
+      throw error;
+    }
+
+    if (segStat.isSymbolicLink()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Refusing to access symlinked directory "${current}".`,
+      );
+    }
+    if (!segStat.isDirectory()) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Expected directory "${current}" is not a directory.`,
+      );
+    }
+
+    const realCurrent = await realpath(current);
+    if (realCurrent !== expectedReal) {
+      throw new LeetxError(
+        'UNSAFE_PATH',
+        `Resolved directory "${realCurrent}" escapes expected directory "${realBase}".`,
+      );
+    }
+  }
+
+  return { exists: true, realBase, realDir: expectedReal };
 }

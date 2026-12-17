@@ -465,6 +465,7 @@ export function registerProblemCommand(
               workspaceId: hydrated.workspaceId,
               problemDir: hydrated.problemDir,
               updatedFields: hydrated.updatedFields,
+              ...(hydrated.warnings !== undefined ? { warnings: hydrated.warnings } : {}),
               problem: hydrated.metadata,
             },
             null,
@@ -485,6 +486,11 @@ export function registerProblemCommand(
         console.log(`  URL:       ${hydrated.metadata.source.url}`);
       }
       console.log(`  Updated:   ${hydrated.updatedFields.join(', ')}`);
+      if (hydrated.warnings) {
+        for (const warning of hydrated.warnings) {
+          console.error(chalk.yellow(`  Warning:   ${warning}`));
+        }
+      }
     });
 
   problemCmd
@@ -566,6 +572,7 @@ export function registerProblemCommand(
                 workspaceId: hydrated.workspaceId,
                 problemDir: hydrated.problemDir,
                 updatedFields: hydrated.updatedFields,
+                ...(hydrated.warnings !== undefined ? { warnings: hydrated.warnings } : {}),
                 problem: hydrated.metadata,
               },
               null,
@@ -589,6 +596,11 @@ export function registerProblemCommand(
           console.log(`  URL:        ${url}`);
         }
         console.log(`  Directory:  ${hydrated.problemDir}`);
+        if (hydrated.warnings) {
+          for (const warning of hydrated.warnings) {
+            console.error(chalk.yellow(`  Warning:   ${warning}`));
+          }
+        }
         return;
       }
 

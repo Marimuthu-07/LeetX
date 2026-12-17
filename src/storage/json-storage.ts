@@ -45,6 +45,8 @@ import {
   readValidatedJson,
   removeIgnoringEnoent,
   resolveRealLockKey,
+  verifyContainedDirectory,
+  verifyRegularFileTarget,
   withInProcessLock,
 } from './atomic-fs.js';
 import type {
@@ -158,7 +160,11 @@ export class JsonStorageBackend implements StorageBackend {
   }
 
   async listProblems(problemsRootDir: string): Promise<readonly StoredProblemRecord[]> {
-    if (!(await pathExists(problemsRootDir))) {
+    const dirCheck = await verifyContainedDirectory(problemsRootDir, this.workspaceRoot, {
+      allowMissing: true,
+      allowBaseSymlink: true,
+    });
+    if (!dirCheck.exists) {
       return [];
     }
 
@@ -168,12 +174,22 @@ export class JsonStorageBackend implements StorageBackend {
     const seenById = new Map<number, StoredProblemRecord>();
 
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name.startsWith('.')) {
+      if (entry.name.startsWith('.')) {
         continue;
       }
       const problemDir = path.join(problemsRootDir, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new LeetxError(
+          'UNSAFE_PATH',
+          `Refusing to access symlinked problem directory "${problemDir}".`,
+        );
+      }
+      if (!entry.isDirectory()) {
+        continue;
+      }
       const metadataPath = path.join(problemDir, PROBLEM_FILE_NAME);
-      if (!(await pathExists(metadataPath))) {
+      const targetCheck = await verifyRegularFileTarget(metadataPath, problemDir);
+      if (!targetCheck.exists) {
         continue;
       }
       const metadata = await this.readProblem(problemDir);
@@ -508,7 +524,8 @@ export class JsonStorageBackend implements StorageBackend {
   async readTestCases(testsDir: string, kind: 'examples' | 'custom'): Promise<TestSuiteFile> {
     const fileName = kind === 'examples' ? EXAMPLES_TEST_FILE_NAME : CUSTOM_TEST_FILE_NAME;
     const filePath = path.join(testsDir, fileName);
-    if (!(await pathExists(filePath))) {
+    const targetCheck = await verifyRegularFileTarget(filePath, testsDir);
+    if (!targetCheck.exists) {
       return { schemaVersion: CURRENT_SCHEMA_VERSION, cases: [] };
     }
     return readValidatedJson(filePath, TestSuiteFileSchema);

@@ -38,8 +38,11 @@ import {
   isEnoentError,
   pathExists,
   pathExistsStrict,
+  readOptionalRegularFileSafely,
   removeIgnoringEnoent,
   safeWriteText,
+  verifyContainedDirectory,
+  verifyRegularFileTarget,
   withWorkspaceLock,
 } from '../storage/atomic-fs.js';
 import { assertProblemDirectoryIdConsistent } from '../storage/json-storage.js';
@@ -100,27 +103,44 @@ function finalizeUniqueMatch(
   return unique[0]!;
 }
 
-async function readOptionalText(filePath: string): Promise<string | null> {
-  try {
-    return await readFile(filePath, 'utf8');
-  } catch (error) {
-    if (isEnoentError(error)) {
-      return null;
-    }
-    throw error;
-  }
-}
-
 async function restoreTextFileOrRemove(
   filePath: string,
+  expectedDir: string,
+  expectedBaseDir: string,
   previousContent: string | null,
   unlinkFn: (target: string) => Promise<void>,
 ): Promise<void> {
+  await verifyContainedDirectory(expectedDir, expectedBaseDir, {
+    allowMissing: previousContent === null,
+    allowBaseSymlink: false,
+  });
+  const targetCheck = await verifyRegularFileTarget(filePath, expectedDir);
   if (previousContent !== null) {
     await atomicWriteText(filePath, previousContent);
-  } else {
+  } else if (targetCheck.exists) {
     await removeIgnoringEnoent(unlinkFn, filePath);
   }
+}
+
+function formatSafeCleanupTag(error: unknown): string {
+  if (typeof error !== 'object' || error === null) {
+    return typeof error;
+  }
+  const candidate = error as { name?: unknown; code?: unknown };
+  const parts: string[] = [];
+  if (
+    typeof candidate.name === 'string' &&
+    /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(candidate.name)
+  ) {
+    parts.push(candidate.name);
+  }
+  if (
+    typeof candidate.code === 'string' &&
+    /^[A-Z][A-Z0-9_]{0,31}$/.test(candidate.code)
+  ) {
+    parts.push(`code=${candidate.code}`);
+  }
+  return parts.length > 0 ? parts.join(' ') : 'Error';
 }
 
 const RemoteExampleBaselineEntrySchema = z.object({
@@ -192,14 +212,17 @@ function deepEqualJson(a: unknown, b: unknown): boolean {
   return false;
 }
 
-function areTestCasesEquivalent(a: TestCaseInput, b: TestCaseInput): boolean {
+function areTestCasesEquivalentIgnoringId(a: TestCaseInput, b: TestCaseInput): boolean {
   return (
-    a.id === b.id &&
     (a.name ?? undefined) === (b.name ?? undefined) &&
     a.comparisonMode === b.comparisonMode &&
     deepEqualJson(a.args, b.args) &&
     deepEqualJson(a.expected, b.expected)
   );
+}
+
+function areTestCasesEquivalent(a: TestCaseInput, b: TestCaseInput): boolean {
+  return a.id === b.id && areTestCasesEquivalentIgnoringId(a, b);
 }
 
 function areTestSuitesEquivalent(a: TestSuiteFile, b: TestSuiteFile): boolean {
@@ -267,29 +290,73 @@ function mergeRemoteExamplesSuite(
   const nextCases: TestCaseInput[] = [];
   const nextBaselineEntries: RemoteExampleBaselineEntry[] = [];
 
-  for (const prevCase of prevSuite.cases) {
-    const baseline = baselineByLocalId.get(prevCase.id);
-    if (baseline && !baseline.deletedByUser && areTestCasesEquivalent(prevCase, baseline.testCase)) {
-      handledRemoteIds.add(baseline.remoteId);
-      const updatedIncoming = incomingByRemoteId.get(baseline.remoteId);
-      if (updatedIncoming) {
-        const nextCase = TestCaseSchema.parse({ ...updatedIncoming, id: prevCase.id });
-        nextCases.push(nextCase);
-        usedLocalIds.add(nextCase.id);
+  if (prevBaseline === null) {
+    const matchedRemoteByPrevIndex = new Map<number, TestCaseInput>();
+
+    prevSuite.cases.forEach((prevCase, index) => {
+      const sameIdRemote = incomingByRemoteId.get(prevCase.id);
+      if (
+        sameIdRemote &&
+        !handledRemoteIds.has(sameIdRemote.id) &&
+        areTestCasesEquivalentIgnoringId(prevCase, sameIdRemote)
+      ) {
+        matchedRemoteByPrevIndex.set(index, sameIdRemote);
+        handledRemoteIds.add(sameIdRemote.id);
+      }
+    });
+
+    prevSuite.cases.forEach((prevCase, index) => {
+      if (matchedRemoteByPrevIndex.has(index)) {
+        return;
+      }
+      const equivalentRemote = incoming.find(
+        (remoteCase) =>
+          !handledRemoteIds.has(remoteCase.id) &&
+          areTestCasesEquivalentIgnoringId(prevCase, remoteCase),
+      );
+      if (equivalentRemote) {
+        matchedRemoteByPrevIndex.set(index, equivalentRemote);
+        handledRemoteIds.add(equivalentRemote.id);
+      }
+    });
+
+    prevSuite.cases.forEach((prevCase, index) => {
+      nextCases.push(prevCase);
+      usedLocalIds.add(prevCase.id);
+      const matchedRemote = matchedRemoteByPrevIndex.get(index);
+      if (matchedRemote) {
         nextBaselineEntries.push({
-          remoteId: baseline.remoteId,
-          localId: nextCase.id,
-          testCase: nextCase,
+          remoteId: matchedRemote.id,
+          localId: prevCase.id,
+          testCase: prevCase,
         });
       }
-      continue;
-    }
+    });
+  } else {
+    for (const prevCase of prevSuite.cases) {
+      const baseline = baselineByLocalId.get(prevCase.id);
+      if (baseline && !baseline.deletedByUser && areTestCasesEquivalent(prevCase, baseline.testCase)) {
+        handledRemoteIds.add(baseline.remoteId);
+        const updatedIncoming = incomingByRemoteId.get(baseline.remoteId);
+        if (updatedIncoming) {
+          const nextCase = TestCaseSchema.parse({ ...updatedIncoming, id: prevCase.id });
+          nextCases.push(nextCase);
+          usedLocalIds.add(nextCase.id);
+          nextBaselineEntries.push({
+            remoteId: baseline.remoteId,
+            localId: nextCase.id,
+            testCase: nextCase,
+          });
+        }
+        continue;
+      }
 
-    nextCases.push(prevCase);
-    usedLocalIds.add(prevCase.id);
-    if (baseline) {
-      handledRemoteIds.add(baseline.remoteId);
-      nextBaselineEntries.push(baseline);
+      nextCases.push(prevCase);
+      usedLocalIds.add(prevCase.id);
+      if (baseline) {
+        handledRemoteIds.add(baseline.remoteId);
+        nextBaselineEntries.push(baseline);
+      }
     }
   }
 
@@ -385,6 +452,7 @@ export interface HydrateRemoteProblemResult {
   readonly problemDir: string;
   readonly metadata: ProblemMetadata;
   readonly updatedFields: readonly string[];
+  readonly warnings?: readonly string[] | undefined;
 }
 
 export interface PickProblemInput {
@@ -987,7 +1055,15 @@ export class ProblemManager {
     );
     const notesContent = renderProblemNotes(metadata);
 
+    await verifyContainedDirectory(params.problemsRoot, this.workspaceRoot, {
+      allowMissing: true,
+      allowBaseSymlink: true,
+    });
     await ensureDir(params.problemsRoot);
+    await verifyContainedDirectory(params.problemsRoot, this.workspaceRoot, {
+      allowMissing: false,
+      allowBaseSymlink: true,
+    });
     const stagingDir = path.join(
       params.problemsRoot,
       `.staging-hydrate-${workspaceId}-${this.generateStagingToken()}`,
@@ -1019,6 +1095,10 @@ export class ProblemManager {
         examplesBaseline,
       );
 
+      await verifyContainedDirectory(targetDir, params.problemsRoot, {
+        allowMissing: true,
+        allowBaseSymlink: false,
+      });
       if (await pathExistsStrict(targetDir)) {
         throw new ConflictError(
           `Problem directory "${targetDir}" already exists. Refusing to overwrite it.`,
@@ -1042,7 +1122,13 @@ export class ProblemManager {
         {
           step: promoted ? 'remove promoted problem directory' : 'remove staging directory',
           resource: cleanupTarget,
-          run: () => this.removeDir(cleanupTarget),
+          run: async () => {
+            await verifyContainedDirectory(cleanupTarget, params.problemsRoot, {
+              allowMissing: true,
+              allowBaseSymlink: false,
+            });
+            await this.removeDir(cleanupTarget);
+          },
         },
       ]);
     }
@@ -1068,18 +1154,33 @@ export class ProblemManager {
     readonly problemsRoot: string;
   }): Promise<HydrateRemoteProblemResult> {
     const existingDir = params.existing.problemDir;
+    await verifyContainedDirectory(params.problemsRoot, this.workspaceRoot, {
+      allowMissing: false,
+      allowBaseSymlink: true,
+    });
+    await verifyContainedDirectory(existingDir, params.problemsRoot, {
+      allowMissing: false,
+      allowBaseSymlink: false,
+    });
+
     const prevMetadata = params.existing.metadata;
     assertProblemDirectoryIdConsistent(existingDir, prevMetadata);
 
     const subdirs = this.resolveSubdirs(existingDir, params.config.directories);
+    await verifyContainedDirectory(subdirs.testsDir, existingDir, {
+      allowMissing: true,
+      allowBaseSymlink: false,
+    });
+
     const liveProblemPath = path.join(existingDir, PROBLEM_FILE_NAME);
     const liveDescriptionPath = path.join(existingDir, REMOTE_DESCRIPTION_FILE_NAME);
     const liveExamplesPath = path.join(subdirs.testsDir, EXAMPLES_TEST_FILE_NAME);
     const liveBaselinePath = path.join(subdirs.testsDir, REMOTE_EXAMPLES_BASELINE_FILE_NAME);
 
-    const prevDescriptionRaw = await readOptionalText(liveDescriptionPath);
-    const prevExamplesRaw = await readOptionalText(liveExamplesPath);
-    const prevBaselineRaw = await readOptionalText(liveBaselinePath);
+    await verifyRegularFileTarget(liveProblemPath, existingDir);
+    const prevDescriptionRaw = await readOptionalRegularFileSafely(liveDescriptionPath, existingDir);
+    const prevExamplesRaw = await readOptionalRegularFileSafely(liveExamplesPath, subdirs.testsDir);
+    const prevBaselineRaw = await readOptionalRegularFileSafely(liveBaselinePath, subdirs.testsDir);
     const prevExamplesSuite = await this.storage.readTestCases(subdirs.testsDir, 'examples');
     const prevBaseline = parseOptionalRemoteExamplesBaseline(prevBaselineRaw, liveBaselinePath);
     const prevState = params.state;
@@ -1161,12 +1262,22 @@ export class ProblemManager {
       await this.renamePath(stagedDescriptionPath, liveDescriptionPath);
       promotedDescription = true;
 
+      await verifyContainedDirectory(subdirs.testsDir, existingDir, {
+        allowMissing: true,
+        allowBaseSymlink: false,
+      });
       await ensureDir(subdirs.testsDir);
+      await verifyContainedDirectory(subdirs.testsDir, existingDir, {
+        allowMissing: false,
+        allowBaseSymlink: false,
+      });
       if (examplesMerge.changed) {
+        await verifyRegularFileTarget(liveExamplesPath, subdirs.testsDir);
         await this.renamePath(stagedExamplesPath, liveExamplesPath);
         promotedExamples = true;
       }
 
+      await verifyRegularFileTarget(liveBaselinePath, subdirs.testsDir);
       await this.renamePath(stagedBaselinePath, liveBaselinePath);
       promotedBaseline = true;
 
@@ -1179,8 +1290,6 @@ export class ProblemManager {
         });
         promotedState = true;
       }
-
-      await this.removeDir(stagingDir);
     } catch (error) {
       const rollbackSteps: RollbackStep[] = [];
 
@@ -1195,14 +1304,28 @@ export class ProblemManager {
         rollbackSteps.push({
           step: 'restore remote examples baseline',
           resource: liveBaselinePath,
-          run: () => restoreTextFileOrRemove(liveBaselinePath, prevBaselineRaw, this.unlinkFile),
+          run: () =>
+            restoreTextFileOrRemove(
+              liveBaselinePath,
+              subdirs.testsDir,
+              existingDir,
+              prevBaselineRaw,
+              this.unlinkFile,
+            ),
         });
       }
       if (promotedExamples) {
         rollbackSteps.push({
           step: 'restore example test cases',
           resource: liveExamplesPath,
-          run: () => restoreTextFileOrRemove(liveExamplesPath, prevExamplesRaw, this.unlinkFile),
+          run: () =>
+            restoreTextFileOrRemove(
+              liveExamplesPath,
+              subdirs.testsDir,
+              existingDir,
+              prevExamplesRaw,
+              this.unlinkFile,
+            ),
         });
       }
       if (promotedDescription) {
@@ -1210,23 +1333,57 @@ export class ProblemManager {
           step: 'restore remote problem description',
           resource: liveDescriptionPath,
           run: () =>
-            restoreTextFileOrRemove(liveDescriptionPath, prevDescriptionRaw, this.unlinkFile),
+            restoreTextFileOrRemove(
+              liveDescriptionPath,
+              existingDir,
+              params.problemsRoot,
+              prevDescriptionRaw,
+              this.unlinkFile,
+            ),
         });
       }
       if (promotedProblem) {
         rollbackSteps.push({
           step: 'restore problem metadata',
           resource: liveProblemPath,
-          run: () => this.storage.writeProblem(existingDir, prevMetadata),
+          run: async () => {
+            await verifyContainedDirectory(existingDir, params.problemsRoot, {
+              allowMissing: false,
+              allowBaseSymlink: false,
+            });
+            await verifyRegularFileTarget(liveProblemPath, existingDir);
+            await this.storage.writeProblem(existingDir, prevMetadata);
+          },
         });
       }
       rollbackSteps.push({
         step: 'remove hydration staging directory',
         resource: stagingDir,
-        run: () => this.removeDir(stagingDir),
+        run: async () => {
+          await verifyContainedDirectory(stagingDir, params.problemsRoot, {
+            allowMissing: true,
+            allowBaseSymlink: false,
+          });
+          await this.removeDir(stagingDir);
+        },
       });
 
       await runRollback('Remote problem hydration update', error, rollbackSteps);
+    }
+
+    const warnings: string[] = [];
+    try {
+      await verifyContainedDirectory(stagingDir, params.problemsRoot, {
+        allowMissing: true,
+        allowBaseSymlink: false,
+      });
+      await this.removeDir(stagingDir);
+    } catch (cleanupError) {
+      const stagingName = path.basename(stagingDir);
+      const tag = formatSafeCleanupTag(cleanupError);
+      warnings.push(
+        `Committed remote problem update, but failed to clean up temporary staging directory "${stagingName}" (${tag}). You may remove "${stagingName}" manually.`,
+      );
     }
 
     return {
@@ -1237,6 +1394,7 @@ export class ProblemManager {
       updatedFields: examplesMerge.changed
         ? ['metadata', 'description', 'examples']
         : ['metadata', 'description'],
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
 

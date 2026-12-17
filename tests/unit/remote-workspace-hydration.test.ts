@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +17,7 @@ import {
   ConfigValidationError,
   ConflictError,
   InvalidIdentifierError,
+  LeetxError,
   TransactionRollbackError,
 } from '../../src/core/errors.js';
 import { ProblemManager } from '../../src/core/problem-manager.js';
@@ -571,32 +572,61 @@ describe('Phase 4.3.6B-2 Atomic Remote Workspace Hydration', () => {
       (await readdir(path.join(ws2.root, 'problems'))).filter((n) => n.startsWith('.staging')),
     ).toEqual([]);
 
-    // 5. Failure during cleanup throws TransactionRollbackError while still restoring original workspace
-    const cleanupErr = new Error('Simulated EACCES removing staging dir');
+    // 5. Post-commit staging cleanup failure does NOT roll back committed data and emits a safe diagnostic warning
+    const cleanupErr = Object.assign(new Error('Simulated EACCES removing /secret/host/path'), {
+      code: 'EACCES',
+    });
     const wsCleanupFail = new ProblemManager(ws2.root, ws2.storage, {
       removeDir: async () => {
         throw cleanupErr;
       },
     });
-    await expect(
-      wsCleanupFail.hydrateRemoteProblem({
-        provider: 'leetcode',
-        externalId: '1',
-        detail: makeProblemDetail({
-          title: 'Rolled Back After Cleanup Fail',
-          descriptionMarkdown: 'Must roll back.',
-        }),
+    const postCleanupRes = await wsCleanupFail.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        title: 'Committed Despite Cleanup Fail',
+        descriptionMarkdown: 'Committed description.',
       }),
-    ).rejects.toBeInstanceOf(TransactionRollbackError);
+    });
 
-    expect((await ws2.storage.readProblem(hydrated.problemDir)).title).toBe('Stable Title');
+    expect(postCleanupRes.metadata.title).toBe('Committed Despite Cleanup Fail');
+    expect((await ws2.storage.readProblem(hydrated.problemDir)).title).toBe(
+      'Committed Despite Cleanup Fail',
+    );
     expect(await readFile(path.join(hydrated.problemDir, README_FILE_NAME), 'utf8')).toBe(
       origReadme,
     );
     expect(
       await readFile(path.join(hydrated.problemDir, REMOTE_DESCRIPTION_FILE_NAME), 'utf8'),
-    ).toBe(origDescription);
+    ).toContain('Committed description.');
     expect(await pathExists(hydrated.problemDir)).toBe(true);
+    expect(postCleanupRes.warnings).toHaveLength(1);
+    expect(postCleanupRes.warnings?.[0]).toContain('.staging-hydrate-update-');
+    expect(postCleanupRes.warnings?.[0]).toContain('code=EACCES');
+    expect(postCleanupRes.warnings?.[0]).not.toContain('/secret/host/path');
+
+    // Genuine pre-commit failure (writeState throws after file renames) still rolls back committed files
+    const preCommitStorage = new JsonStorageBackend(ws2.root);
+    const writeStateErr = new Error('Simulated pre-commit state write failure');
+    vi.spyOn(preCommitStorage, 'writeState').mockRejectedValueOnce(writeStateErr);
+    const wsPreCommitFail = new ProblemManager(ws2.root, preCommitStorage);
+    await expect(
+      wsPreCommitFail.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail({
+          title: 'Should Roll Back Pre-Commit',
+          descriptionMarkdown: 'Should roll back.',
+        }),
+      }),
+    ).rejects.toThrow(writeStateErr);
+    expect((await ws2.storage.readProblem(hydrated.problemDir)).title).toBe(
+      'Committed Despite Cleanup Fail',
+    );
+    expect(
+      await readFile(path.join(hydrated.problemDir, REMOTE_DESCRIPTION_FILE_NAME), 'utf8'),
+    ).toContain('Committed description.');
   });
 
   it('serializes concurrent hydration of identical and distinct problems without nested-lock deadlocks', async () => {
@@ -960,5 +990,282 @@ describe('Phase 4.3.6B-2 Atomic Remote Workspace Hydration', () => {
     expect(result.workspaceId).toBe(1);
     expect(path.basename(result.problemDir)).toBe('0001-some-problem');
     expect(await readFile(preservedFile, 'utf8')).toBe('do not overwrite');
+  });
+
+  it('rejects symlinked problems root, problem directory, tests directory, and regular problem files across create, update, listing, and rollback', async () => {
+    const externalDir = await mkdtemp(path.join(os.tmpdir(), 'leetx-ext-sym-'));
+    tempDirs.push(externalDir);
+    const externalFile = path.join(externalDir, 'outside.txt');
+    await writeFile(externalFile, 'EXTERNAL_SENTINEL', 'utf8');
+
+    // 1. Symlinked problems root blocks create hydration & listProblems
+    const { root: root1, storage: storage1, problems: problems1 } = await makeWorkspace();
+    await rm(path.join(root1, 'problems'), { recursive: true, force: true });
+    await symlink(externalDir, path.join(root1, 'problems'));
+
+    await expect(storage1.listProblems(path.join(root1, 'problems'))).rejects.toMatchObject({
+      code: 'UNSAFE_PATH',
+    });
+    await expect(
+      problems1.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail(),
+      }),
+    ).rejects.toMatchObject({ code: 'UNSAFE_PATH' });
+    expect(await readFile(externalFile, 'utf8')).toBe('EXTERNAL_SENTINEL');
+    expect(await readdir(externalDir)).toEqual(['outside.txt']);
+
+    // 2. Symlinked problem directory blocks listProblems (and update)
+    const { root: root2, storage: storage2 } = await makeWorkspace();
+    await symlink(externalDir, path.join(root2, 'problems', '0001-two-sum'));
+    await expect(storage2.listProblems(path.join(root2, 'problems'))).rejects.toMatchObject({
+      code: 'UNSAFE_PATH',
+    });
+    expect(await readFile(externalFile, 'utf8')).toBe('EXTERNAL_SENTINEL');
+
+    // 3. Symlinked problem.json, DESCRIPTION.md, tests/, examples.json, and .remote-examples-baseline.json block update/list cleanly
+    for (const targetKind of [
+      'testsDir',
+      'problemJson',
+      'descriptionMd',
+      'examplesJson',
+      'baselineJson',
+    ] as const) {
+      const { storage, problems } = await makeWorkspace();
+      const hydrated = await problems.hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail(),
+      });
+      const testsDir = path.join(hydrated.problemDir, 'tests');
+
+      if (targetKind === 'testsDir') {
+        await rm(testsDir, { recursive: true, force: true });
+        await symlink(externalDir, testsDir);
+      } else if (targetKind === 'problemJson') {
+        const p = path.join(hydrated.problemDir, PROBLEM_FILE_NAME);
+        await unlink(p);
+        await symlink(externalFile, p);
+        await expect(storage.listProblems(path.dirname(hydrated.problemDir))).rejects.toMatchObject({
+          code: 'UNSAFE_PATH',
+        });
+      } else if (targetKind === 'descriptionMd') {
+        const p = path.join(hydrated.problemDir, REMOTE_DESCRIPTION_FILE_NAME);
+        await unlink(p);
+        await symlink(externalFile, p);
+      } else if (targetKind === 'examplesJson') {
+        const p = path.join(testsDir, EXAMPLES_TEST_FILE_NAME);
+        await unlink(p);
+        await symlink(externalFile, p);
+      } else {
+        const p = path.join(testsDir, REMOTE_EXAMPLES_BASELINE_FILE_NAME);
+        await unlink(p);
+        await symlink(externalFile, p);
+      }
+
+      await expect(
+        problems.hydrateRemoteProblem({
+          provider: 'leetcode',
+          externalId: '1',
+          detail: makeProblemDetail({ title: 'Should Reject Symlink' }),
+        }),
+      ).rejects.toMatchObject({ code: 'UNSAFE_PATH' });
+      expect(await readFile(externalFile, 'utf8')).toBe('EXTERNAL_SENTINEL');
+    }
+
+    // 4. Rollback refuses to write through a symlinked tests directory injected mid-commit
+    const wsRb = await makeWorkspace();
+    const initial = await wsRb.problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({ title: 'Original Before Race' }),
+    });
+    const testsDirRb = path.join(initial.problemDir, 'tests');
+    const rbStorage = new JsonStorageBackend(wsRb.root);
+    vi.spyOn(rbStorage, 'writeState').mockImplementationOnce(async () => {
+      await rm(testsDirRb, { recursive: true, force: true });
+      await symlink(externalDir, testsDirRb);
+      throw new Error('Injected state write failure during symlinked rollback test');
+    });
+
+    const rbProblems = new ProblemManager(wsRb.root, rbStorage);
+    const rbErr = await rbProblems
+      .hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail({
+          title: 'Updated Title',
+          examples: [
+            { id: 'ex-1', args: [[9, 1], 10], expected: [0, 1], comparisonMode: 'exact' },
+          ],
+        }),
+      })
+      .catch((e: unknown) => e);
+
+    expect(rbErr).toBeInstanceOf(TransactionRollbackError);
+    const typedRb = rbErr as TransactionRollbackError;
+    expect(
+      typedRb.rollbackFailures.some(
+        (failure) =>
+          failure.error instanceof LeetxError && failure.error.code === 'UNSAFE_PATH',
+      ),
+    ).toBe(true);
+    expect(await readFile(externalFile, 'utf8')).toBe('EXTERNAL_SENTINEL');
+    expect(await readdir(externalDir)).toEqual(['outside.txt']);
+  });
+
+  it('deduplicates equivalent pre-existing examples when .remote-examples-baseline.json is missing without merging differing cases', async () => {
+    const { storage, problems } = await makeWorkspace();
+
+    // 1. Existing examples identical to incoming (baseline missing) -> no duplicate ex-N entries created
+    const first = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        examples: [
+          { id: 'ex-1', args: [[2, 7, 11, 15], 9], expected: [0, 1], comparisonMode: 'exact' },
+          { id: 'ex-2', args: [[3, 2, 4], 6], expected: [1, 2], comparisonMode: 'exact' },
+        ],
+      }),
+    });
+    const testsDir = path.join(first.problemDir, 'tests');
+    const baselinePath = path.join(testsDir, REMOTE_EXAMPLES_BASELINE_FILE_NAME);
+    await unlink(baselinePath);
+
+    const sameRes = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        examples: [
+          { id: 'ex-1', args: [[2, 7, 11, 15], 9], expected: [0, 1], comparisonMode: 'exact' },
+          { id: 'ex-2', args: [[3, 2, 4], 6], expected: [1, 2], comparisonMode: 'exact' },
+        ],
+      }),
+    });
+    expect(sameRes.updatedFields).toEqual(['metadata', 'description']);
+    const suiteAfterSame = await storage.readTestCases(testsDir, 'examples');
+    expect(suiteAfterSame.cases.map((c) => c.id)).toEqual(['ex-1', 'ex-2']);
+    expect(await pathExists(baselinePath)).toBe(true);
+
+    // 2. Existing examples include distinct user-created case + renumbered matching cases -> preserve all user IDs, no duplicates
+    await unlink(baselinePath);
+    await storage.writeTestCases(testsDir, 'examples', {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      lastCaseNumber: 3,
+      cases: [
+        { id: 'ex-1', name: 'user-note', args: [[2, 7, 11, 15], 9], expected: [0, 1], comparisonMode: 'exact' },
+        { id: 'ex-2', args: [[1, 2], 3], expected: [0, 1], comparisonMode: 'unordered_array' },
+        { id: 'ex-3', args: [[3, 2, 4], 6], expected: [1, 2], comparisonMode: 'exact' },
+      ],
+    });
+
+    await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        examples: [
+          // Differs in name ('user-note' vs undefined) from ex-1 -> must NOT merge with ex-1
+          { id: 'ex-1', args: [[2, 7, 11, 15], 9], expected: [0, 1], comparisonMode: 'exact' },
+          // Matches ex-3 content despite different ID ('ex-2' vs 'ex-3') -> must deduplicate against ex-3
+          { id: 'ex-2', args: [[3, 2, 4], 6], expected: [1, 2], comparisonMode: 'exact' },
+          // Materially different (expected [0, 2] vs ex-2 [0, 1] / comparisonMode exact vs unordered_array) -> appended
+          { id: 'ex-3', args: [[1, 2], 3], expected: [0, 2], comparisonMode: 'exact' },
+        ],
+      }),
+    });
+
+    const suiteAfterMixed = await storage.readTestCases(testsDir, 'examples');
+    const ids = suiteAfterMixed.cases.map((c) => c.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    // Original 3 user cases preserved verbatim + 2 distinct incoming examples added without duplicating ex-3's matched case
+    expect(suiteAfterMixed.cases).toHaveLength(5);
+    expect(suiteAfterMixed.cases[0]?.name).toBe('user-note');
+    expect(suiteAfterMixed.cases[1]?.comparisonMode).toBe('unordered_array');
+    expect(suiteAfterMixed.cases[2]?.id).toBe('ex-3');
+    expect(suiteAfterMixed.cases.slice(3).map((c) => c.expected)).toEqual([
+      [0, 1],
+      [0, 2],
+    ]);
+  });
+
+  it('recreates missing tests directory and example artifacts safely during remote problem rehydration', async () => {
+    const { root, storage, problems } = await makeWorkspace();
+    const externalSiblingDir = await mkdtemp(path.join(os.tmpdir(), 'leetx-missing-tests-ext-'));
+    tempDirs.push(externalSiblingDir);
+    const externalSentinel = path.join(externalSiblingDir, 'sentinel.txt');
+    await writeFile(externalSentinel, 'OUTSIDE_UNTOUCHED', 'utf8');
+
+    const initial = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        title: 'Two Sum',
+        descriptionMarkdown: 'Initial description.',
+        examples: [
+          { id: 'ex-1', args: [[2, 7, 11, 15], 9], expected: [0, 1], comparisonMode: 'exact' },
+        ],
+      }),
+    });
+
+    const testsDir = path.join(initial.problemDir, 'tests');
+    await rm(testsDir, { recursive: true, force: true });
+    expect(await pathExists(testsDir)).toBe(false);
+
+    const updatedExamples = [
+      { id: 'ex-1', args: [[2, 7, 11, 15], 9], expected: [0, 1], comparisonMode: 'exact' as const },
+      { id: 'ex-2', args: [[3, 2, 4], 6], expected: [1, 2], comparisonMode: 'exact' as const },
+    ];
+
+    const rehydrated = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        title: 'Two Sum Updated',
+        difficulty: 'medium',
+        descriptionMarkdown: 'Updated remote description with recreated tests.',
+        examples: updatedExamples,
+      }),
+    });
+
+    expect(rehydrated.created).toBe(false);
+    expect(rehydrated.workspaceId).toBe(initial.workspaceId);
+    expect(rehydrated.problemDir).toBe(initial.problemDir);
+    expect(rehydrated.updatedFields).toEqual(['metadata', 'description', 'examples']);
+
+    const storedMeta = await storage.readProblem(initial.problemDir);
+    expect(storedMeta.id).toBe(initial.metadata.id);
+    expect(storedMeta.slug).toBe(initial.metadata.slug);
+    expect(storedMeta.title).toBe('Two Sum Updated');
+    expect(storedMeta.difficulty).toBe('medium');
+    expect(storedMeta.createdAt).toBe(initial.metadata.createdAt);
+
+    const descriptionText = await readFile(
+      path.join(initial.problemDir, REMOTE_DESCRIPTION_FILE_NAME),
+      'utf8',
+    );
+    expect(descriptionText).toContain('Updated remote description with recreated tests.');
+
+    expect(await pathExists(testsDir)).toBe(true);
+
+    const recreatedSuite = await storage.readTestCases(testsDir, 'examples');
+    expect(recreatedSuite.cases).toEqual(updatedExamples);
+    const caseIds = recreatedSuite.cases.map((c) => c.id);
+    expect(new Set(caseIds).size).toBe(caseIds.length);
+
+    const baselineRaw = await readFile(
+      path.join(testsDir, REMOTE_EXAMPLES_BASELINE_FILE_NAME),
+      'utf8',
+    );
+    const baseline = JSON.parse(baselineRaw) as {
+      entries: Array<{ remoteId: string; localId: string; testCase: unknown }>;
+    };
+    expect(baseline.entries).toEqual(
+      updatedExamples.map((tc) => ({ remoteId: tc.id, localId: tc.id, testCase: tc })),
+    );
+
+    expect(await pathExists(path.join(root, '.leetx', 'state.json'))).toBe(true);
+    expect(await readFile(externalSentinel, 'utf8')).toBe('OUTSIDE_UNTOUCHED');
+    expect(await readdir(externalSiblingDir)).toEqual(['sentinel.txt']);
   });
 });
