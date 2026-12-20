@@ -400,24 +400,15 @@ export async function safeWriteText(
   return createFileExclusive(filePath, content);
 }
 
-export async function readValidatedJson<T>(
+/**
+ * Parses and validates an already-read JSON string against a Zod schema without performing any I/O.
+ * Throws `StorageCorruptionError` on malformed JSON or schema validation failure.
+ */
+export function parseValidatedJsonText<T>(
+  raw: string,
   filePath: string,
   schema: ZodType<T, unknown>,
-): Promise<T> {
-  let raw: string;
-  try {
-    raw = await readRegularFileSafely(filePath, { expectedDir: path.dirname(filePath) });
-  } catch (error) {
-    if (error instanceof LeetxError && error.code === 'UNSAFE_PATH') {
-      throw error;
-    }
-    throw new StorageCorruptionError(
-      filePath,
-      `Failed to read JSON file "${filePath}".`,
-      error,
-    );
-  }
-
+): T {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -442,6 +433,27 @@ export async function readValidatedJson<T>(
   }
 
   return result.data;
+}
+
+export async function readValidatedJson<T>(
+  filePath: string,
+  schema: ZodType<T, unknown>,
+): Promise<T> {
+  let raw: string;
+  try {
+    raw = await readRegularFileSafely(filePath, { expectedDir: path.dirname(filePath) });
+  } catch (error) {
+    if (error instanceof LeetxError && error.code === 'UNSAFE_PATH') {
+      throw error;
+    }
+    throw new StorageCorruptionError(
+      filePath,
+      `Failed to read JSON file "${filePath}".`,
+      error,
+    );
+  }
+
+  return parseValidatedJsonText(raw, filePath, schema);
 }
 
 export interface FileStatLike {

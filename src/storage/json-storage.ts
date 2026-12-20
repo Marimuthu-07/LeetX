@@ -530,8 +530,13 @@ export class JsonStorageBackend implements StorageBackend {
   }
 
   async readSubmissionManifest(submissionsDir: string): Promise<SubmissionManifest> {
+    await verifyContainedDirectory(submissionsDir, this.workspaceRoot, {
+      allowMissing: true,
+      allowBaseSymlink: true,
+    });
     const filePath = path.join(submissionsDir, SUBMISSION_MANIFEST_FILE_NAME);
-    if (!(await pathExists(filePath))) {
+    const targetCheck = await verifyRegularFileTarget(filePath, submissionsDir);
+    if (!targetCheck.exists) {
       return { schemaVersion: CURRENT_SCHEMA_VERSION, entries: {} };
     }
     return readValidatedJson(filePath, SubmissionManifestSchema);
@@ -542,7 +547,13 @@ export class JsonStorageBackend implements StorageBackend {
     manifest: SubmissionManifest,
   ): Promise<void> {
     const validated = SubmissionManifestSchema.parse(manifest);
-    await atomicWriteJson(path.join(submissionsDir, SUBMISSION_MANIFEST_FILE_NAME), validated);
+    await verifyContainedDirectory(submissionsDir, this.workspaceRoot, {
+      allowMissing: true,
+      allowBaseSymlink: true,
+    });
+    const filePath = path.join(submissionsDir, SUBMISSION_MANIFEST_FILE_NAME);
+    await verifyRegularFileTarget(filePath, submissionsDir);
+    await atomicWriteJson(filePath, validated);
   }
 
   async readTestCases(testsDir: string, kind: 'examples' | 'custom'): Promise<TestSuiteFile> {
@@ -566,15 +577,30 @@ export class JsonStorageBackend implements StorageBackend {
   }
 
   async appendTestResult(testsDir: string, record: TestRunRecord): Promise<void> {
+    await verifyContainedDirectory(testsDir, this.workspaceRoot, {
+      allowMissing: true,
+      allowBaseSymlink: true,
+    });
     const existing = await this.readTestResults(testsDir);
     const validated = TestRunRecordSchema.parse(record);
     const updated = [...existing, validated];
-    await atomicWriteJson(path.join(testsDir, TEST_RESULTS_FILE_NAME), updated);
+    await verifyContainedDirectory(testsDir, this.workspaceRoot, {
+      allowMissing: true,
+      allowBaseSymlink: true,
+    });
+    const filePath = path.join(testsDir, TEST_RESULTS_FILE_NAME);
+    await verifyRegularFileTarget(filePath, testsDir);
+    await atomicWriteJson(filePath, updated);
   }
 
   async readTestResults(testsDir: string): Promise<readonly TestRunRecord[]> {
+    await verifyContainedDirectory(testsDir, this.workspaceRoot, {
+      allowMissing: true,
+      allowBaseSymlink: true,
+    });
     const filePath = path.join(testsDir, TEST_RESULTS_FILE_NAME);
-    if (!(await pathExists(filePath))) {
+    const targetCheck = await verifyRegularFileTarget(filePath, testsDir);
+    if (!targetCheck.exists) {
       return [];
     }
     return readValidatedJson(filePath, TestResultsArraySchema);

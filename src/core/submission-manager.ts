@@ -1,4 +1,4 @@
-import { lstat, readFile, rmdir, unlink } from 'node:fs/promises';
+import { lstat, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import {
   APPROACH_FILE_NAME,
@@ -16,8 +16,11 @@ import {
   createFileExclusive,
   ensureDir,
   pathExistsStrict,
+  readRegularFileSafely,
   removeIgnoringEnoent,
   resolveRealLockKey,
+  verifyContainedDirectory,
+  verifyRegularFileTarget,
   withInProcessLock,
 } from '../storage/atomic-fs.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
@@ -45,6 +48,21 @@ export interface PromoteSubmissionResult {
   readonly submissionFilePath: string;
   readonly overwritten: boolean;
   readonly displacedApproach?: string | undefined;
+}
+
+function getOptionalWorkspaceRoot(
+  storage: StorageBackend,
+  problemManager: ProblemManager,
+): string | undefined {
+  const fromStorage = (storage as { readonly workspaceRoot?: unknown }).workspaceRoot;
+  if (typeof fromStorage === 'string' && fromStorage.length > 0) {
+    return path.resolve(fromStorage);
+  }
+  const fromManager = (problemManager as { readonly workspaceRoot?: unknown }).workspaceRoot;
+  if (typeof fromManager === 'string' && fromManager.length > 0) {
+    return path.resolve(fromManager);
+  }
+  return undefined;
 }
 
 function revertSubmittedLanguageStatus(
@@ -104,6 +122,14 @@ export class SubmissionManager {
     const lockKey = `approach:${await resolveRealLockKey(subdirs.approachesDir)}`;
 
     return withInProcessLock(lockKey, async () => {
+      const workspaceRoot = getOptionalWorkspaceRoot(this.storage, this.problemManager);
+      const verifyDir = async (dirPath: string, allowMissing: boolean): Promise<void> => {
+        await verifyContainedDirectory(dirPath, workspaceRoot ?? problemDir, {
+          allowMissing,
+          allowBaseSymlink: workspaceRoot !== undefined,
+        });
+      };
+
       const resolved = await this.approachManager.resolveSolutionFile({
         problemIdentifier: input.problemIdentifier,
         approachName: input.approachName,
@@ -119,12 +145,23 @@ export class SubmissionManager {
       const entryFile = langState?.entryFile ?? resolved.language.defaultEntryFile;
       const submissionFilePath = path.join(submissionLangDir, entryFile);
 
+      await verifyDir(subdirs.submissionsDir, true);
+      await verifyDir(submissionLangDir, true);
+
       const manifestPath = path.join(subdirs.submissionsDir, SUBMISSION_MANIFEST_FILE_NAME);
-      const manifestExisted = await pathExistsStrict(manifestPath, this.lstatFn);
+      const manifestCheck = await verifyRegularFileTarget(manifestPath, subdirs.submissionsDir, {
+        lstatFn: this.lstatFn,
+      });
+      const manifestExisted = manifestCheck.exists;
       const previousManifest = await this.storage.readSubmissionManifest(subdirs.submissionsDir);
       const previousApproach = resolved.approach;
 
-      const alreadyExists = await pathExistsStrict(submissionFilePath, this.lstatFn);
+      const submissionTargetCheck = await verifyRegularFileTarget(
+        submissionFilePath,
+        submissionLangDir,
+        { lstatFn: this.lstatFn },
+      );
+      const alreadyExists = submissionTargetCheck.exists;
       if (alreadyExists && !allowOverwrite) {
         throw new ConflictError(
           `Submission file already exists at "${submissionFilePath}". Pass --force (with confirmation) to overwrite it.`,
@@ -132,9 +169,14 @@ export class SubmissionManager {
       }
 
       const previousSubmissionContent =
-        alreadyExists && allowOverwrite ? await readFile(submissionFilePath, 'utf8') : null;
+        alreadyExists && allowOverwrite
+          ? await readRegularFileSafely(submissionFilePath, { expectedDir: submissionLangDir })
+          : null;
 
-      const sourceContent = await readFile(resolved.filePath, 'utf8');
+      await verifyDir(path.dirname(resolved.filePath), false);
+      const sourceContent = await readRegularFileSafely(resolved.filePath, {
+        expectedDir: path.dirname(resolved.filePath),
+      });
       const now = new Date().toISOString();
       const relativeSource = path.relative(resolved.problemDir, resolved.filePath);
 
@@ -180,6 +222,7 @@ export class SubmissionManager {
 
       if (previousOwnerName && previousOwnerName !== resolved.approach.name) {
         const previousOwnerDir = resolveApproachDir(subdirs.approachesDir, previousOwnerName);
+        await verifyDir(previousOwnerDir, true);
         if (await pathExistsStrict(path.join(previousOwnerDir, APPROACH_FILE_NAME), this.lstatFn)) {
           const previousOwner = await this.storage.readApproach(previousOwnerDir);
           const stillOwnsAnotherLang = Object.values(updatedManifest.entries).some(
@@ -231,7 +274,13 @@ export class SubmissionManager {
         if (!submissionLangDirExisted) {
           createdSubmissionLangDir = true;
         }
+        await verifyDir(subdirs.submissionsDir, true);
+        await verifyDir(submissionLangDir, true);
         await this.ensureDirFn(submissionLangDir);
+        await verifyDir(submissionLangDir, false);
+        await verifyRegularFileTarget(submissionFilePath, submissionLangDir, {
+          lstatFn: this.lstatFn,
+        });
 
         if (allowOverwrite) {
           // Production atomicWriteText writes via temp sibling + rename; mark mutated before calling
@@ -249,13 +298,29 @@ export class SubmissionManager {
           }
         }
 
+        await verifyDir(subdirs.submissionsDir, false);
+        await verifyRegularFileTarget(manifestPath, subdirs.submissionsDir, {
+          lstatFn: this.lstatFn,
+        });
         wroteManifest = true;
         await this.storage.writeSubmissionManifest(subdirs.submissionsDir, updatedManifest);
 
+        await verifyDir(resolved.approachDir, false);
+        await verifyRegularFileTarget(
+          path.join(resolved.approachDir, APPROACH_FILE_NAME),
+          resolved.approachDir,
+          { lstatFn: this.lstatFn },
+        );
         wroteApproach = true;
         await this.storage.writeApproach(resolved.approachDir, updatedApproach);
 
         if (previousOwnerRecord) {
+          await verifyDir(previousOwnerRecord.dir, false);
+          await verifyRegularFileTarget(
+            path.join(previousOwnerRecord.dir, APPROACH_FILE_NAME),
+            previousOwnerRecord.dir,
+            { lstatFn: this.lstatFn },
+          );
           wrotePreviousOwner = true;
           await this.storage.writeApproach(previousOwnerRecord.dir, previousOwnerRecord.updated);
           displacedApproach = previousOwnerName;
@@ -265,17 +330,29 @@ export class SubmissionManager {
         if (wrotePreviousOwner && previousOwnerRecord) {
           const ownerDir = previousOwnerRecord.dir;
           const ownerPrev = previousOwnerRecord.previous;
+          const ownerMetaPath = path.join(ownerDir, APPROACH_FILE_NAME);
           steps.push({
             step: 'restore displaced approach metadata',
-            resource: path.join(ownerDir, APPROACH_FILE_NAME),
-            run: () => this.storage.writeApproach(ownerDir, ownerPrev),
+            resource: ownerMetaPath,
+            run: async () => {
+              await verifyDir(ownerDir, false);
+              await verifyRegularFileTarget(ownerMetaPath, ownerDir, { lstatFn: this.lstatFn });
+              await this.storage.writeApproach(ownerDir, ownerPrev);
+            },
           });
         }
         if (wroteApproach) {
+          const approachMetaPath = path.join(resolved.approachDir, APPROACH_FILE_NAME);
           steps.push({
             step: 'restore promoted approach metadata',
-            resource: path.join(resolved.approachDir, APPROACH_FILE_NAME),
-            run: () => this.storage.writeApproach(resolved.approachDir, previousApproach),
+            resource: approachMetaPath,
+            run: async () => {
+              await verifyDir(resolved.approachDir, false);
+              await verifyRegularFileTarget(approachMetaPath, resolved.approachDir, {
+                lstatFn: this.lstatFn,
+              });
+              await this.storage.writeApproach(resolved.approachDir, previousApproach);
+            },
           });
         }
         if (wroteManifest) {
@@ -283,13 +360,27 @@ export class SubmissionManager {
             steps.push({
               step: 'restore submission manifest',
               resource: manifestPath,
-              run: () => this.storage.writeSubmissionManifest(subdirs.submissionsDir, previousManifest),
+              run: async () => {
+                await verifyDir(subdirs.submissionsDir, false);
+                await verifyRegularFileTarget(manifestPath, subdirs.submissionsDir, {
+                  lstatFn: this.lstatFn,
+                });
+                await this.storage.writeSubmissionManifest(subdirs.submissionsDir, previousManifest);
+              },
             });
           } else {
             steps.push({
               step: 'remove created submission manifest',
               resource: manifestPath,
-              run: () => removeIgnoringEnoent(this.removeFileFn, manifestPath),
+              run: async () => {
+                await verifyDir(subdirs.submissionsDir, true);
+                const check = await verifyRegularFileTarget(manifestPath, subdirs.submissionsDir, {
+                  lstatFn: this.lstatFn,
+                });
+                if (check.exists) {
+                  await removeIgnoringEnoent(this.removeFileFn, manifestPath);
+                }
+              },
             });
           }
         }
@@ -299,13 +390,27 @@ export class SubmissionManager {
             steps.push({
               step: 'restore previous submission file',
               resource: submissionFilePath,
-              run: () => this.writeTextFileFn(submissionFilePath, prevContent),
+              run: async () => {
+                await verifyDir(submissionLangDir, false);
+                await verifyRegularFileTarget(submissionFilePath, submissionLangDir, {
+                  lstatFn: this.lstatFn,
+                });
+                await this.writeTextFileFn(submissionFilePath, prevContent);
+              },
             });
           } else {
             steps.push({
               step: 'remove created submission file',
               resource: submissionFilePath,
-              run: () => removeIgnoringEnoent(this.removeFileFn, submissionFilePath),
+              run: async () => {
+                await verifyDir(submissionLangDir, true);
+                const check = await verifyRegularFileTarget(submissionFilePath, submissionLangDir, {
+                  lstatFn: this.lstatFn,
+                });
+                if (check.exists) {
+                  await removeIgnoringEnoent(this.removeFileFn, submissionFilePath);
+                }
+              },
             });
           }
         }
@@ -313,14 +418,20 @@ export class SubmissionManager {
           steps.push({
             step: 'remove created submission language directory',
             resource: submissionLangDir,
-            run: () => removeIgnoringEnoent(this.removeEmptyDirFn, submissionLangDir),
+            run: async () => {
+              await verifyDir(submissionLangDir, true);
+              await removeIgnoringEnoent(this.removeEmptyDirFn, submissionLangDir);
+            },
           });
         }
         if (createdSubmissionsDir) {
           steps.push({
             step: 'remove created submissions directory',
             resource: subdirs.submissionsDir,
-            run: () => removeIgnoringEnoent(this.removeEmptyDirFn, subdirs.submissionsDir),
+            run: async () => {
+              await verifyDir(subdirs.submissionsDir, true);
+              await removeIgnoringEnoent(this.removeEmptyDirFn, subdirs.submissionsDir);
+            },
           });
         }
         if (steps.length > 0) {

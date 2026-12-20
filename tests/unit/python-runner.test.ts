@@ -381,7 +381,7 @@ describe('PythonLanguageAdapter validation, harness generation & error classific
         registry: fakeRegistry,
         engine: {
           runInTempWorkspace: async (
-            options: { sourceFilePath: string; entryFileName?: string; keepTempOnFailure?: boolean; onWarning?: (m: string) => void },
+            options: { sourceFilePath?: string; sourceCode: string; entryFileName?: string; keepTempOnFailure?: boolean; onWarning?: (m: string) => void },
             callback: Parameters<typeof runner['engine']['runInTempWorkspace']>[1],
           ) => {
             const { ExecutionEngine } = await import('../../src/testing/engine.js');

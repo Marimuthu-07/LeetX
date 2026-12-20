@@ -187,15 +187,12 @@ describe('ExecutionEngine (node guinea-pig)', () => {
   it('executes in an isolated 0700 temp dir with src/build/work, emits one-time warning, and cleans up on success', async () => {
     const sourceRoot = await makeTempDir('leetx-src-');
     const solutionPath = path.join(sourceRoot, 'solution.mjs');
-    await writeFile(
-      solutionPath,
-      [
-        "import fs from 'node:fs';",
-        "const data = JSON.parse(fs.readFileSync(0, 'utf8'));",
-        "console.log(JSON.stringify({ sum: data.a + data.b, cwd: process.cwd() }));",
-      ].join('\n'),
-      'utf8',
-    );
+    const solutionCode = [
+      "import fs from 'node:fs';",
+      "const data = JSON.parse(fs.readFileSync(0, 'utf8'));",
+      "console.log(JSON.stringify({ sum: data.a + data.b, cwd: process.cwd() }));",
+    ].join('\n');
+    await writeFile(solutionPath, solutionCode, 'utf8');
 
     const warnings: string[] = [];
     const engine = new ExecutionEngine();
@@ -205,6 +202,7 @@ describe('ExecutionEngine (node guinea-pig)', () => {
     const outcome = await engine.runInTempWorkspace(
       {
         sourceFilePath: solutionPath,
+        sourceCode: solutionCode,
         onWarning: (msg) => warnings.push(msg),
       },
       async (ws) => {
@@ -238,6 +236,7 @@ describe('ExecutionEngine (node guinea-pig)', () => {
     await engine.runInTempWorkspace(
       {
         sourceFilePath: solutionPath,
+        sourceCode: solutionCode,
         onWarning: (msg) => warnings.push(msg),
       },
       async () => ({ ok: true, result: null }),
@@ -248,13 +247,14 @@ describe('ExecutionEngine (node guinea-pig)', () => {
   it('cleans up on failure by default, preserves when keepTempOnFailure=true, and cleans up on thrown errors', async () => {
     const sourceRoot = await makeTempDir('leetx-src-');
     const solutionPath = path.join(sourceRoot, 'fail.mjs');
-    await writeFile(solutionPath, "console.error('boom'); process.exit(2);\n", 'utf8');
+    const failCode = "console.error('boom'); process.exit(2);\n";
+    await writeFile(solutionPath, failCode, 'utf8');
 
     const engine = new ExecutionEngine();
     let tempDirDefault = '';
 
     const failDefault = await engine.runInTempWorkspace(
-      { sourceFilePath: solutionPath, onWarning: () => {} },
+      { sourceFilePath: solutionPath, sourceCode: failCode, onWarning: () => {} },
       async (ws) => {
         tempDirDefault = ws.tempDir;
         const proc = await ws.exec(process.execPath, [ws.copiedSolutionPath]);
@@ -268,7 +268,7 @@ describe('ExecutionEngine (node guinea-pig)', () => {
 
     // keepTempOnFailure: true preserves temp dir on failure
     const failKeep = await engine.runInTempWorkspace(
-      { sourceFilePath: solutionPath, keepTempOnFailure: true, onWarning: () => {} },
+      { sourceFilePath: solutionPath, sourceCode: failCode, keepTempOnFailure: true, onWarning: () => {} },
       async (ws) => {
         const proc = await ws.exec(process.execPath, [ws.copiedSolutionPath]);
         return { ok: proc.exitCode === 0, result: proc };
@@ -284,7 +284,7 @@ describe('ExecutionEngine (node guinea-pig)', () => {
     let tempDirThrown = '';
     await expect(
       engine.runInTempWorkspace(
-        { sourceFilePath: solutionPath, keepTempOnFailure: true, onWarning: () => {} },
+        { sourceFilePath: solutionPath, sourceCode: failCode, keepTempOnFailure: true, onWarning: () => {} },
         async (ws) => {
           tempDirThrown = ws.tempDir;
           throw new Error('unexpected runner crash');
@@ -297,11 +297,8 @@ describe('ExecutionEngine (node guinea-pig)', () => {
   it('registers SIGINT/SIGTERM handlers during active runs, kills active child + removes temp dir on signal, and deregisters in finally', async () => {
     const sourceRoot = await makeTempDir('leetx-src-');
     const solutionPath = path.join(sourceRoot, 'wait.mjs');
-    await writeFile(
-      solutionPath,
-      "process.stdout.write('WAITING\\n'); setInterval(() => {}, 60000);\n",
-      'utf8',
-    );
+    const waitCode = "process.stdout.write('WAITING\\n'); setInterval(() => {}, 60000);\n";
+    await writeFile(solutionPath, waitCode, 'utf8');
 
     const emitter = new EventEmitter();
     const signalTarget: SignalTarget = {
@@ -317,6 +314,7 @@ describe('ExecutionEngine (node guinea-pig)', () => {
     const outcome = await engine.runInTempWorkspace(
       {
         sourceFilePath: solutionPath,
+        sourceCode: waitCode,
         signalTarget,
         onWarning: () => {},
       },

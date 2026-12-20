@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { CURRENT_SCHEMA_VERSION } from '../config/defaults.js';
 import {
@@ -32,6 +32,7 @@ import type {
   ToolchainStatus,
 } from '../languages/language.interface.js';
 import type { LanguageRegistry } from '../languages/registry.js';
+import { readRegularFileSafely } from '../storage/atomic-fs.js';
 import type { StorageBackend } from '../storage/storage.interface.js';
 import { resolveProblemSubdirs, validateApproachName } from '../utils/paths.js';
 import { resolveExecutable, type ProcessRunResult } from '../utils/process.js';
@@ -387,12 +388,14 @@ export class LeetxTestRunner implements TestRunner {
     const entryFileName =
       approach.languages[language.id]?.entryFile ?? path.basename(filePath);
 
+    const userSource = await readRegularFileSafely(filePath, {
+      expectedDir: path.dirname(filePath),
+    });
+
     if (adapter.validateBeforeExecution) {
-      const userSource = await readFile(filePath, 'utf8');
       adapter.validateBeforeExecution({ signature, sourceCode: userSource, cases });
     } else if (language.id === 'java') {
       validateJavaSignature(signature);
-      const userSource = await readFile(filePath, 'utf8');
       validateJavaSource(userSource);
       for (const testCase of cases) {
         validateJavaLongPrecision(signature, testCase.id, testCase.args, testCase.expected);
@@ -414,6 +417,7 @@ export class LeetxTestRunner implements TestRunner {
     const engineOutcome = await this.engine.runInTempWorkspace<TestSuiteResult>(
       {
         sourceFilePath: filePath,
+        sourceCode: userSource,
         entryFileName,
         keepTempOnFailure: request.keepTempOnFailure,
         onWarning: request.onWarning,
@@ -421,9 +425,8 @@ export class LeetxTestRunner implements TestRunner {
       },
       async (ws) => {
         if (adapter.prepareCompileSource) {
-          const copiedSource = await readFile(ws.copiedSolutionPath, 'utf8');
-          const preparedSource = adapter.prepareCompileSource(copiedSource);
-          if (preparedSource !== copiedSource) {
+          const preparedSource = adapter.prepareCompileSource(userSource);
+          if (preparedSource !== userSource) {
             await writeFile(ws.copiedSolutionPath, preparedSource, 'utf8');
           }
         }

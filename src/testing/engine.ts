@@ -1,5 +1,5 @@
 import { rmSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -29,7 +29,8 @@ export function resetUnsandboxedWarningForTests(): void {
 }
 
 export interface ExecutionWorkspaceOptions {
-  readonly sourceFilePath: string;
+  readonly sourceFilePath?: string | undefined;
+  readonly sourceCode: string;
   readonly entryFileName?: string | undefined;
   readonly keepTempOnFailure?: boolean | undefined;
   readonly onWarning?: ((message: string) => void) | undefined;
@@ -94,7 +95,9 @@ export class ExecutionEngine {
       const srcDir = path.join(tempDir, 'src');
       const buildDir = path.join(tempDir, 'build');
       const workDir = path.join(tempDir, 'work');
-      const entryFileName = options.entryFileName ?? path.basename(options.sourceFilePath);
+      const entryFileName =
+        options.entryFileName ??
+        (options.sourceFilePath ? path.basename(options.sourceFilePath) : 'solution');
       const copiedSolutionPath = path.join(srcDir, entryFileName);
 
       signalTarget.on('SIGINT', onTerminationSignal);
@@ -104,7 +107,7 @@ export class ExecutionEngine {
       await mkdir(srcDir, { recursive: true });
       await mkdir(buildDir, { recursive: true });
       await mkdir(workDir, { recursive: true });
-      await copyFile(options.sourceFilePath, copiedSolutionPath);
+      await writeFile(copiedSolutionPath, options.sourceCode, 'utf8');
 
       const workspace: PreparedExecutionWorkspace = {
         tempDir,

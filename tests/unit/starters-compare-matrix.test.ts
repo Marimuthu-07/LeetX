@@ -488,7 +488,8 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
     const fakeEngine = {
       runInTempWorkspace: async (
         options: {
-          sourceFilePath: string;
+          sourceFilePath?: string;
+          sourceCode: string;
           entryFileName?: string;
           keepTempOnFailure?: boolean;
           onWarning?: (m: string) => void;
@@ -522,16 +523,17 @@ describe('multi-approach test matrix & compareApproaches (fast fake runner)', ()
         const srcDir = path.join(tempDir, 'src');
         const buildDir = path.join(tempDir, 'build');
         const workDir = path.join(tempDir, 'work');
-        const { mkdir, copyFile } = await import('node:fs/promises');
+        const { mkdir } = await import('node:fs/promises');
         await mkdir(srcDir, { recursive: true });
         await mkdir(buildDir, { recursive: true });
         await mkdir(workDir, { recursive: true });
         const copiedSolutionPath = path.join(
           srcDir,
-          options.entryFileName ?? path.basename(options.sourceFilePath),
+          options.entryFileName ??
+            (options.sourceFilePath ? path.basename(options.sourceFilePath) : 'solution'),
         );
-        await copyFile(options.sourceFilePath, copiedSolutionPath);
-        const solText = await readFile(copiedSolutionPath, 'utf8');
+        await writeFile(copiedSolutionPath, options.sourceCode, 'utf8');
+        const solText = options.sourceCode;
 
         const outcome = await callback({
           tempDir,

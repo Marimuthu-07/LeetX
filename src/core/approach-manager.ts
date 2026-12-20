@@ -25,6 +25,7 @@ import {
   pathExistsStrict,
   removeIgnoringEnoent,
   resolveRealLockKey,
+  verifyContainedDirectory,
   verifyRegularFileTarget,
   withInProcessLock,
 } from '../storage/atomic-fs.js';
@@ -131,6 +132,21 @@ export interface CompareApproachesReport {
     readonly activeApproach: string | null;
   };
   readonly approaches: readonly CompareApproachRow[];
+}
+
+function getOptionalWorkspaceRoot(
+  storage: StorageBackend,
+  problemManager: ProblemManager,
+): string | undefined {
+  const fromStorage = (storage as { readonly workspaceRoot?: unknown }).workspaceRoot;
+  if (typeof fromStorage === 'string' && fromStorage.length > 0) {
+    return path.resolve(fromStorage);
+  }
+  const fromManager = (problemManager as { readonly workspaceRoot?: unknown }).workspaceRoot;
+  if (typeof fromManager === 'string' && fromManager.length > 0) {
+    return path.resolve(fromManager);
+  }
+  return undefined;
 }
 
 export class ApproachManager {
@@ -712,8 +728,17 @@ export class ApproachManager {
     }
 
     const langDir = resolveApproachLanguageDir(subdirs.approachesDir, approachName, descriptor.id);
+    const workspaceRoot = getOptionalWorkspaceRoot(this.storage, this.problemManager);
+    const verifyDir = async (dirPath: string, allowMissing: boolean): Promise<void> => {
+      await verifyContainedDirectory(dirPath, workspaceRoot ?? problemDir, {
+        allowMissing,
+        allowBaseSymlink: workspaceRoot !== undefined,
+      });
+    };
 
     if (!input.createLanguageIfMissing) {
+      await verifyDir(subdirs.approachesDir, true);
+      await verifyDir(approachDir, true);
       if (!(await pathExistsStrict(approachJsonPath, this.lstatFn))) {
         throw new ApproachNotFoundError(problem.id, approachName);
       }
@@ -724,6 +749,7 @@ export class ApproachManager {
         existingLangState?.entryFile ?? descriptor.defaultEntryFile,
       );
       const filePath = path.join(langDir, entryFile);
+      await verifyDir(langDir, true);
       const targetCheck = await verifyRegularFileTarget(filePath, langDir, {
         lstatFn: this.lstatFn,
       });
@@ -748,6 +774,8 @@ export class ApproachManager {
 
     const lockKey = `approach:${await resolveRealLockKey(subdirs.approachesDir)}`;
     return withInProcessLock(lockKey, async () => {
+      await verifyDir(subdirs.approachesDir, true);
+      await verifyDir(approachDir, true);
       if (!(await pathExistsStrict(approachJsonPath, this.lstatFn))) {
         throw new ApproachNotFoundError(problem.id, approachName);
       }
@@ -759,6 +787,7 @@ export class ApproachManager {
       );
       const lockedFilePath = path.join(langDir, lockedEntryFile);
 
+      await verifyDir(langDir, true);
       const existingTarget = await verifyRegularFileTarget(lockedFilePath, langDir, {
         lstatFn: this.lstatFn,
       });
@@ -786,10 +815,13 @@ export class ApproachManager {
       let starterNote: string | undefined;
 
       try {
+        await verifyDir(langDir, true);
         if (!langDirExisted) {
           createdLangDir = true;
         }
         await this.ensureDirFn(langDir);
+        await verifyDir(langDir, false);
+        await verifyRegularFileTarget(lockedFilePath, langDir, { lstatFn: this.lstatFn });
 
         const starter = renderStarterTemplateWithInfo(descriptor, {
           problemId: problem.id,
@@ -831,21 +863,38 @@ export class ApproachManager {
           steps.push({
             step: 'restore approach metadata',
             resource: approachJsonPath,
-            run: () => this.storage.writeApproach(approachDir, originalApproach),
+            run: async () => {
+              await verifyDir(approachDir, false);
+              await verifyRegularFileTarget(approachJsonPath, approachDir, {
+                lstatFn: this.lstatFn,
+              });
+              await this.storage.writeApproach(approachDir, originalApproach);
+            },
           });
         }
         if (createdSolutionFile) {
           steps.push({
             step: 'remove created solution file',
             resource: lockedFilePath,
-            run: () => removeIgnoringEnoent(this.removeFile, lockedFilePath),
+            run: async () => {
+              await verifyDir(langDir, true);
+              const check = await verifyRegularFileTarget(lockedFilePath, langDir, {
+                lstatFn: this.lstatFn,
+              });
+              if (check.exists) {
+                await removeIgnoringEnoent(this.removeFile, lockedFilePath);
+              }
+            },
           });
         }
         if (createdLangDir) {
           steps.push({
             step: 'remove created approach language directory',
             resource: langDir,
-            run: () => removeIgnoringEnoent(this.removeEmptyDirFn, langDir),
+            run: async () => {
+              await verifyDir(langDir, true);
+              await removeIgnoringEnoent(this.removeEmptyDirFn, langDir);
+            },
           });
         }
         if (steps.length > 0) {

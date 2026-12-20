@@ -20,7 +20,12 @@ import {
   type ParsedSetupProblem,
   type ParseSetupPasteInput,
 } from '../providers/paste-parser.js';
-import { pathExists, withWorkspaceLock } from '../storage/atomic-fs.js';
+import {
+  pathExists,
+  verifyContainedDirectory,
+  verifyRegularFileTarget,
+  withWorkspaceLock,
+} from '../storage/atomic-fs.js';
 import { assertProblemDirectoryIdConsistent } from '../storage/json-storage.js';
 import type { StorageBackend, StoredProblemRecord } from '../storage/storage.interface.js';
 import {
@@ -227,7 +232,12 @@ export class SetupManager {
         }
 
         const metadataPath = path.join(existing.problemDir, PROBLEM_FILE_NAME);
-        if (!(await pathExists(metadataPath))) {
+        await verifyContainedDirectory(existing.problemDir, this.workspaceRoot, {
+          allowMissing: true,
+          allowBaseSymlink: true,
+        });
+        const metadataCheck = await verifyRegularFileTarget(metadataPath, existing.problemDir);
+        if (!metadataCheck.exists) {
           throw new StaleSetupPlanError(
             `Setup plan for problem #${existing.metadata.id} is stale: problem metadata at "${metadataPath}" no longer exists. Run "leetx setup ${existing.metadata.id}" again to preview.`,
           );
@@ -245,6 +255,10 @@ export class SetupManager {
         }
 
         const subdirs = resolveProblemSubdirs(existing.problemDir, config.directories);
+        await verifyContainedDirectory(subdirs.testsDir, this.workspaceRoot, {
+          allowMissing: true,
+          allowBaseSymlink: true,
+        });
         const prevExamples = await this.storage.readTestCases(subdirs.testsDir, 'examples');
         if (!existing.examplesFingerprint) {
           throw new StaleSetupPlanError(
@@ -332,9 +346,22 @@ export class SetupManager {
         let wroteState = false;
 
         try {
+          await verifyContainedDirectory(existing.problemDir, this.workspaceRoot, {
+            allowMissing: false,
+            allowBaseSymlink: true,
+          });
+          await verifyRegularFileTarget(metadataPath, existing.problemDir);
           wroteProblem = true;
           await this.storage.writeProblem(existing.problemDir, updatedProblem);
           if (nextSuite) {
+            await verifyContainedDirectory(subdirs.testsDir, this.workspaceRoot, {
+              allowMissing: true,
+              allowBaseSymlink: true,
+            });
+            await verifyRegularFileTarget(
+              path.join(subdirs.testsDir, EXAMPLES_TEST_FILE_NAME),
+              subdirs.testsDir,
+            );
             wroteExamples = true;
             await this.storage.writeTestCases(subdirs.testsDir, 'examples', nextSuite);
           }
@@ -362,6 +389,14 @@ export class SetupManager {
 
           if (wroteExamples && nextSuite) {
             try {
+              await verifyContainedDirectory(subdirs.testsDir, this.workspaceRoot, {
+                allowMissing: true,
+                allowBaseSymlink: true,
+              });
+              await verifyRegularFileTarget(
+                path.join(subdirs.testsDir, EXAMPLES_TEST_FILE_NAME),
+                subdirs.testsDir,
+              );
               await this.storage.writeTestCases(subdirs.testsDir, 'examples', prevExamples);
             } catch (rollbackError) {
               rollbackFailures.push({
@@ -374,6 +409,11 @@ export class SetupManager {
 
           if (wroteProblem) {
             try {
+              await verifyContainedDirectory(existing.problemDir, this.workspaceRoot, {
+                allowMissing: false,
+                allowBaseSymlink: true,
+              });
+              await verifyRegularFileTarget(metadataPath, existing.problemDir);
               await this.storage.writeProblem(existing.problemDir, prevProblem);
             } catch (rollbackError) {
               rollbackFailures.push({
@@ -496,6 +536,10 @@ export class SetupManager {
         }
 
         try {
+          await verifyContainedDirectory(picked.problemDir, this.workspaceRoot, {
+            allowMissing: true,
+            allowBaseSymlink: true,
+          });
           await this.removeDir(picked.problemDir);
         } catch (rollbackError) {
           rollbackFailures.push({

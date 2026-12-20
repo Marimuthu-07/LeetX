@@ -36,6 +36,7 @@ import {
   createFileExclusive,
   ensureDir,
   isEnoentError,
+  parseValidatedJsonText,
   pathExists,
   pathExistsStrict,
   readOptionalRegularFileSafely,
@@ -167,28 +168,7 @@ function parseOptionalExamplesSuite(
   if (raw === null) {
     return { schemaVersion: CURRENT_SCHEMA_VERSION, cases: [] };
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (error) {
-    throw new StorageCorruptionError(
-      filePath,
-      `Corrupted JSON syntax in "${filePath}". Fix or restore the file before continuing.`,
-      error,
-    );
-  }
-  const result = TestSuiteFileSchema.safeParse(parsed);
-  if (!result.success) {
-    const issues = result.error.issues
-      .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
-      .join('; ');
-    throw new StorageCorruptionError(
-      filePath,
-      `Schema validation failed for "${filePath}": ${issues}`,
-      result.error,
-    );
-  }
-  return result.data;
+  return parseValidatedJsonText(raw, filePath, TestSuiteFileSchema);
 }
 
 function parseOptionalRemoteExamplesBaseline(
@@ -542,7 +522,7 @@ export interface WorkspaceStatusSummary {
 }
 
 export class ProblemManager {
-  private readonly workspaceRoot: string;
+  readonly workspaceRoot: string;
   private readonly storage: StorageBackend;
   private readonly removeDir: (dirPath: string) => Promise<void>;
   private readonly resolveSubdirs: typeof resolveProblemSubdirs;
