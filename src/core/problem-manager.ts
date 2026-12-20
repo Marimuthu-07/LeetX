@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, rename, rm, unlink } from 'node:fs/promises';
+import { readdir, rename, rm, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -39,6 +39,7 @@ import {
   pathExists,
   pathExistsStrict,
   readOptionalRegularFileSafely,
+  readRegularFileSafely,
   removeIgnoringEnoent,
   safeWriteText,
   verifyContainedDirectory,
@@ -109,10 +110,11 @@ async function restoreTextFileOrRemove(
   expectedBaseDir: string,
   previousContent: string | null,
   unlinkFn: (target: string) => Promise<void>,
+  options?: { readonly allowBaseSymlink?: boolean | undefined },
 ): Promise<void> {
   await verifyContainedDirectory(expectedDir, expectedBaseDir, {
     allowMissing: previousContent === null,
-    allowBaseSymlink: false,
+    allowBaseSymlink: options?.allowBaseSymlink ?? false,
   });
   const targetCheck = await verifyRegularFileTarget(filePath, expectedDir);
   if (previousContent !== null) {
@@ -157,6 +159,37 @@ const RemoteExamplesBaselineSchema = z.object({
 
 type RemoteExampleBaselineEntry = z.infer<typeof RemoteExampleBaselineEntrySchema>;
 type RemoteExamplesBaselineFile = z.infer<typeof RemoteExamplesBaselineSchema>;
+
+function parseOptionalExamplesSuite(
+  raw: string | null,
+  filePath: string,
+): TestSuiteFile {
+  if (raw === null) {
+    return { schemaVersion: CURRENT_SCHEMA_VERSION, cases: [] };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new StorageCorruptionError(
+      filePath,
+      `Corrupted JSON syntax in "${filePath}". Fix or restore the file before continuing.`,
+      error,
+    );
+  }
+  const result = TestSuiteFileSchema.safeParse(parsed);
+  if (!result.success) {
+    const issues = result.error.issues
+      .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+      .join('; ');
+    throw new StorageCorruptionError(
+      filePath,
+      `Schema validation failed for "${filePath}": ${issues}`,
+      result.error,
+    );
+  }
+  return result.data;
+}
 
 function parseOptionalRemoteExamplesBaseline(
   raw: string | null,
@@ -1095,9 +1128,13 @@ export class ProblemManager {
         examplesBaseline,
       );
 
-      await verifyContainedDirectory(targetDir, params.problemsRoot, {
+      await verifyContainedDirectory(targetDir, this.workspaceRoot, {
         allowMissing: true,
-        allowBaseSymlink: false,
+        allowBaseSymlink: true,
+      });
+      await verifyContainedDirectory(stagingDir, this.workspaceRoot, {
+        allowMissing: false,
+        allowBaseSymlink: true,
       });
       if (await pathExistsStrict(targetDir)) {
         throw new ConflictError(
@@ -1123,9 +1160,9 @@ export class ProblemManager {
           step: promoted ? 'remove promoted problem directory' : 'remove staging directory',
           resource: cleanupTarget,
           run: async () => {
-            await verifyContainedDirectory(cleanupTarget, params.problemsRoot, {
+            await verifyContainedDirectory(cleanupTarget, this.workspaceRoot, {
               allowMissing: true,
-              allowBaseSymlink: false,
+              allowBaseSymlink: true,
             });
             await this.removeDir(cleanupTarget);
           },
@@ -1181,7 +1218,7 @@ export class ProblemManager {
     const prevDescriptionRaw = await readOptionalRegularFileSafely(liveDescriptionPath, existingDir);
     const prevExamplesRaw = await readOptionalRegularFileSafely(liveExamplesPath, subdirs.testsDir);
     const prevBaselineRaw = await readOptionalRegularFileSafely(liveBaselinePath, subdirs.testsDir);
-    const prevExamplesSuite = await this.storage.readTestCases(subdirs.testsDir, 'examples');
+    const prevExamplesSuite = parseOptionalExamplesSuite(prevExamplesRaw, liveExamplesPath);
     const prevBaseline = parseOptionalRemoteExamplesBaseline(prevBaselineRaw, liveBaselinePath);
     const prevState = params.state;
 
@@ -1256,20 +1293,34 @@ export class ProblemManager {
       }
       await atomicWriteJson(stagedBaselinePath, examplesMerge.nextBaseline);
 
+      await verifyContainedDirectory(existingDir, this.workspaceRoot, {
+        allowMissing: false,
+        allowBaseSymlink: true,
+      });
+      await verifyContainedDirectory(stagingDir, this.workspaceRoot, {
+        allowMissing: false,
+        allowBaseSymlink: true,
+      });
+      await verifyRegularFileTarget(liveProblemPath, existingDir);
       await this.renamePath(stagedProblemPath, liveProblemPath);
       promotedProblem = true;
 
+      await verifyContainedDirectory(existingDir, this.workspaceRoot, {
+        allowMissing: false,
+        allowBaseSymlink: true,
+      });
+      await verifyRegularFileTarget(liveDescriptionPath, existingDir);
       await this.renamePath(stagedDescriptionPath, liveDescriptionPath);
       promotedDescription = true;
 
-      await verifyContainedDirectory(subdirs.testsDir, existingDir, {
+      await verifyContainedDirectory(subdirs.testsDir, this.workspaceRoot, {
         allowMissing: true,
-        allowBaseSymlink: false,
+        allowBaseSymlink: true,
       });
       await ensureDir(subdirs.testsDir);
-      await verifyContainedDirectory(subdirs.testsDir, existingDir, {
+      await verifyContainedDirectory(subdirs.testsDir, this.workspaceRoot, {
         allowMissing: false,
-        allowBaseSymlink: false,
+        allowBaseSymlink: true,
       });
       if (examplesMerge.changed) {
         await verifyRegularFileTarget(liveExamplesPath, subdirs.testsDir);
@@ -1308,9 +1359,10 @@ export class ProblemManager {
             restoreTextFileOrRemove(
               liveBaselinePath,
               subdirs.testsDir,
-              existingDir,
+              this.workspaceRoot,
               prevBaselineRaw,
               this.unlinkFile,
+              { allowBaseSymlink: true },
             ),
         });
       }
@@ -1322,9 +1374,10 @@ export class ProblemManager {
             restoreTextFileOrRemove(
               liveExamplesPath,
               subdirs.testsDir,
-              existingDir,
+              this.workspaceRoot,
               prevExamplesRaw,
               this.unlinkFile,
+              { allowBaseSymlink: true },
             ),
         });
       }
@@ -1336,9 +1389,10 @@ export class ProblemManager {
             restoreTextFileOrRemove(
               liveDescriptionPath,
               existingDir,
-              params.problemsRoot,
+              this.workspaceRoot,
               prevDescriptionRaw,
               this.unlinkFile,
+              { allowBaseSymlink: true },
             ),
         });
       }
@@ -1347,9 +1401,9 @@ export class ProblemManager {
           step: 'restore problem metadata',
           resource: liveProblemPath,
           run: async () => {
-            await verifyContainedDirectory(existingDir, params.problemsRoot, {
+            await verifyContainedDirectory(existingDir, this.workspaceRoot, {
               allowMissing: false,
-              allowBaseSymlink: false,
+              allowBaseSymlink: true,
             });
             await verifyRegularFileTarget(liveProblemPath, existingDir);
             await this.storage.writeProblem(existingDir, prevMetadata);
@@ -1360,9 +1414,9 @@ export class ProblemManager {
         step: 'remove hydration staging directory',
         resource: stagingDir,
         run: async () => {
-          await verifyContainedDirectory(stagingDir, params.problemsRoot, {
+          await verifyContainedDirectory(stagingDir, this.workspaceRoot, {
             allowMissing: true,
-            allowBaseSymlink: false,
+            allowBaseSymlink: true,
           });
           await this.removeDir(stagingDir);
         },
@@ -1373,9 +1427,9 @@ export class ProblemManager {
 
     const warnings: string[] = [];
     try {
-      await verifyContainedDirectory(stagingDir, params.problemsRoot, {
+      await verifyContainedDirectory(stagingDir, this.workspaceRoot, {
         allowMissing: true,
-        allowBaseSymlink: false,
+        allowBaseSymlink: true,
       });
       await this.removeDir(stagingDir);
     } catch (cleanupError) {
@@ -1502,8 +1556,13 @@ export class ProblemManager {
   ): Promise<{ problem: ProblemMetadata; notesPath: string }> {
     const resolvedId = await this.resolveIdentifierOrActive(identifier);
     const { problemDir, metadata } = await this.resolveProblem(resolvedId);
+    await verifyContainedDirectory(problemDir, this.workspaceRoot, {
+      allowMissing: false,
+      allowBaseSymlink: true,
+    });
     const notesPath = path.join(problemDir, NOTES_FILE_NAME);
-    if (!(await pathExists(notesPath))) {
+    const targetCheck = await verifyRegularFileTarget(notesPath, problemDir);
+    if (!targetCheck.exists) {
       await safeWriteText(notesPath, renderProblemNotes(metadata));
     }
     return { problem: metadata, notesPath };
@@ -1513,7 +1572,9 @@ export class ProblemManager {
     identifier?: number | string,
   ): Promise<{ problem: ProblemMetadata; notesPath: string; content: string }> {
     const { problem, notesPath } = await this.getNotesPath(identifier);
-    const content = await readFile(notesPath, 'utf8');
+    const content = await readRegularFileSafely(notesPath, {
+      expectedDir: path.dirname(notesPath),
+    });
     return { problem, notesPath, content };
   }
 
@@ -1527,6 +1588,12 @@ export class ProblemManager {
     }
 
     const { problem, notesPath, content } = await this.readNotes(identifier);
+    const problemDir = path.dirname(notesPath);
+    await verifyContainedDirectory(problemDir, this.workspaceRoot, {
+      allowMissing: false,
+      allowBaseSymlink: true,
+    });
+    await verifyRegularFileTarget(notesPath, problemDir);
     const timestamp = new Date().toISOString().slice(0, 10);
     const separator = content.endsWith('\n') ? '' : '\n';
     const updated = `${content}${separator}- [${timestamp}] ${trimmed}\n`;

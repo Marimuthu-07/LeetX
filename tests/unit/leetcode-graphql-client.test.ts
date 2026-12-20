@@ -684,4 +684,52 @@ describe('LeetCodeGraphQLClient', () => {
     expect(throwingCancelCalls).toBe(1);
     expect(mockLockReleased).toBe(true);
   });
+
+  it('matches cf-mitigated challenge headers exactly (trimmed, case-insensitive) without misclassifying non-exact values', async () => {
+    for (const challengeHeader of ['challenge', 'CHALLENGE', '  ChAlLeNgE  ']) {
+      let readerCalled = false;
+      let cancelCalls = 0;
+      const resp = {
+        type: 'basic',
+        status: 200,
+        headers: new Headers({
+          'content-type': 'application/json',
+          'cf-mitigated': challengeHeader,
+        }),
+        body: {
+          locked: false,
+          getReader() {
+            readerCalled = true;
+            throw new Error('Should not read body');
+          },
+          async cancel() {
+            cancelCalls += 1;
+          },
+        },
+      } as unknown as Response;
+
+      const raw = await new LeetCodeGraphQLClient({ fetch: async () => resp }).executeRaw({
+        query: 'query { ok }',
+      });
+      expect(readerCalled, challengeHeader).toBe(false);
+      expect(cancelCalls, challengeHeader).toBe(1);
+      expect(raw.kind, challengeHeader).toBe('html_challenge');
+    }
+
+    for (const nonChallengeHeader of [undefined, '', 'challenge-bypass', 'no-challenge']) {
+      const headers = new Headers({ 'content-type': 'application/json' });
+      if (nonChallengeHeader !== undefined) {
+        headers.set('cf-mitigated', nonChallengeHeader);
+      }
+      const raw = await new LeetCodeGraphQLClient({
+        fetch: async () =>
+          new Response(JSON.stringify({ data: { ok: true } }), { status: 200, headers }),
+      }).executeRaw({ query: 'query { ok }' });
+      expect(raw, String(nonChallengeHeader)).toEqual({
+        kind: 'ok',
+        status: 200,
+        data: { ok: true },
+      });
+    }
+  });
 });

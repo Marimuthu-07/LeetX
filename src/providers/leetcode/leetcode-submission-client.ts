@@ -15,7 +15,10 @@ import {
   SessionExpiredError,
   UnsupportedLanguageError,
 } from '../../core/errors.js';
-import { isCloudflareChallengeResponse } from './leetcode-cloudflare.js';
+import {
+  isCloudflareChallengeHeader,
+  isCloudflareChallengeResponse,
+} from './leetcode-cloudflare.js';
 import {
   DEFAULT_GRAPHQL_TIMEOUT_MS,
   DEFAULT_LEETCODE_MAX_RESPONSE_BYTES,
@@ -428,7 +431,7 @@ export class LeetCodeSubmissionClient {
         };
       }
 
-      if (response.headers.get('cf-mitigated')?.trim().toLowerCase() === 'challenge') {
+      if (isCloudflareChallengeHeader(response)) {
         safeCancelUnreadResponseBody(response);
         return {
           kind: 'cloudflare_challenge',

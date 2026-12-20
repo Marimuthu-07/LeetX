@@ -952,5 +952,18 @@ describe('LeetCodeSubmissionClient', () => {
       expect((err as RemoteChallengeError).httpStatus).toBe(testCase.status);
       assertNoSecretsInError(err);
     }
+
+    // Non-exact or missing cf-mitigated header values must not trigger challenge classification on valid 2xx JSON.
+    for (const nonChallengeHeader of [undefined, '', 'challenge-bypass', 'no-challenge']) {
+      const headers = new Headers({ 'content-type': 'application/json' });
+      if (nonChallengeHeader !== undefined) {
+        headers.set('cf-mitigated', nonChallengeHeader);
+      }
+      const result = await new LeetCodeSubmissionClient({
+        fetch: async () =>
+          new Response(JSON.stringify({ submission_id: 555666 }), { status: 200, headers }),
+      }).submit(makeRequest());
+      expect(result, String(nonChallengeHeader)).toEqual({ submissionId: '555666' });
+    }
   });
 });

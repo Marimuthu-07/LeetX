@@ -1268,4 +1268,172 @@ describe('Phase 4.3.6B-2 Atomic Remote Workspace Hydration', () => {
     expect(await readFile(externalSentinel, 'utf8')).toBe('OUTSIDE_UNTOUCHED');
     expect(await readdir(externalSiblingDir)).toEqual(['sentinel.txt']);
   });
+
+  it('blocks rollback writes and removals when problemsRoot is replaced by a symlink mid-transaction', async () => {
+    const outsideProblems = await mkdtemp(path.join(os.tmpdir(), 'leetx-outside-problems-'));
+    tempDirs.push(outsideProblems);
+    const fakeProblemDir = path.join(outsideProblems, '0001-two-sum');
+    const fakeTestsDir = path.join(fakeProblemDir, 'tests');
+    await mkdir(fakeTestsDir, { recursive: true });
+    const fakeExamplesPath = path.join(fakeTestsDir, EXAMPLES_TEST_FILE_NAME);
+    const fakeBaselinePath = path.join(fakeTestsDir, REMOTE_EXAMPLES_BASELINE_FILE_NAME);
+    const fakeDescPath = path.join(fakeProblemDir, REMOTE_DESCRIPTION_FILE_NAME);
+    const fakeProblemPath = path.join(fakeProblemDir, PROBLEM_FILE_NAME);
+    await writeFile(fakeExamplesPath, 'OUTSIDE_EXAMPLES_SENTINEL', 'utf8');
+    await writeFile(fakeBaselinePath, 'OUTSIDE_BASELINE_SENTINEL', 'utf8');
+    await writeFile(fakeDescPath, 'OUTSIDE_DESC_SENTINEL', 'utf8');
+    await writeFile(fakeProblemPath, 'OUTSIDE_PROBLEM_SENTINEL', 'utf8');
+
+    // 1. Update rollback: writeState fails after swapping <ws>/problems -> symlink to outsideProblems
+    const wsUpdate = await makeWorkspace();
+    await wsUpdate.problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({ title: 'Initial Problem' }),
+    });
+    const problemsRootUpdate = path.join(wsUpdate.root, 'problems');
+    const movedUpdateDir = path.join(wsUpdate.root, 'problems.backup');
+    const updateStorage = new JsonStorageBackend(wsUpdate.root);
+    vi.spyOn(updateStorage, 'writeState').mockImplementationOnce(async () => {
+      const { rename } = await import('node:fs/promises');
+      await rename(problemsRootUpdate, movedUpdateDir);
+      await symlink(outsideProblems, problemsRootUpdate);
+      throw new Error('Simulated writeState failure after problemsRoot symlink swap');
+    });
+
+    const updateErr = await new ProblemManager(wsUpdate.root, updateStorage)
+      .hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail({
+          title: 'Updated Problem',
+          examples: [
+            { id: 'ex-1', args: [[10, 20], 30], expected: [0, 1], comparisonMode: 'exact' },
+          ],
+        }),
+      })
+      .catch((e: unknown) => e);
+
+    expect(updateErr).toBeInstanceOf(TransactionRollbackError);
+    const updateRb = updateErr as TransactionRollbackError;
+    expect(updateRb.rollbackFailures.length).toBeGreaterThanOrEqual(4);
+    expect(
+      updateRb.rollbackFailures.every(
+        (failure) => failure.error instanceof LeetxError && failure.error.code === 'UNSAFE_PATH',
+      ),
+    ).toBe(true);
+    expect(updateRb.message).not.toContain(outsideProblems);
+    expect(await readFile(fakeExamplesPath, 'utf8')).toBe('OUTSIDE_EXAMPLES_SENTINEL');
+    expect(await readFile(fakeBaselinePath, 'utf8')).toBe('OUTSIDE_BASELINE_SENTINEL');
+    expect(await readFile(fakeDescPath, 'utf8')).toBe('OUTSIDE_DESC_SENTINEL');
+    expect(await readFile(fakeProblemPath, 'utf8')).toBe('OUTSIDE_PROBLEM_SENTINEL');
+
+    // 2. Create rollback: writeState fails after swapping <ws>/problems -> symlink to outsideProblems
+    const wsCreate = await makeWorkspace();
+    const problemsRootCreate = path.join(wsCreate.root, 'problems');
+    const movedCreateDir = path.join(wsCreate.root, 'problems.backup');
+    const createStorage = new JsonStorageBackend(wsCreate.root);
+    vi.spyOn(createStorage, 'writeState').mockImplementationOnce(async () => {
+      const { rename } = await import('node:fs/promises');
+      await rename(problemsRootCreate, movedCreateDir);
+      await symlink(outsideProblems, problemsRootCreate);
+      throw new Error('Simulated create writeState failure after problemsRoot symlink swap');
+    });
+
+    const createErr = await new ProblemManager(wsCreate.root, createStorage)
+      .hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail(),
+      })
+      .catch((e: unknown) => e);
+
+    expect(createErr).toBeInstanceOf(TransactionRollbackError);
+    const createRb = createErr as TransactionRollbackError;
+    expect(createRb.rollbackFailures).toHaveLength(1);
+    expect(createRb.rollbackFailures[0]?.error).toBeInstanceOf(LeetxError);
+    expect((createRb.rollbackFailures[0]?.error as LeetxError).code).toBe('UNSAFE_PATH');
+    expect(createRb.message).not.toContain(outsideProblems);
+    expect(await pathExists(fakeProblemDir)).toBe(true);
+    expect(await readFile(fakeExamplesPath, 'utf8')).toBe('OUTSIDE_EXAMPLES_SENTINEL');
+  });
+
+  it('re-verifies liveDescriptionPath immediately before promotion rename and rolls back problem.json on symlink swap', async () => {
+    const externalDir = await mkdtemp(path.join(os.tmpdir(), 'leetx-prerename-'));
+    tempDirs.push(externalDir);
+    const externalFile = path.join(externalDir, 'sentinel.md');
+    await writeFile(externalFile, 'OUTSIDE_MD_SENTINEL', 'utf8');
+
+    const { root, storage, problems } = await makeWorkspace();
+    const initial = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({ title: 'Stable Before Rename Swap' }),
+    });
+    const descPath = path.join(initial.problemDir, REMOTE_DESCRIPTION_FILE_NAME);
+
+    let renameCount = 0;
+    const { rename } = await import('node:fs/promises');
+    const swappedManager = new ProblemManager(root, storage, {
+      renamePath: async (oldPath, newPath) => {
+        renameCount += 1;
+        await rename(oldPath, newPath);
+        if (renameCount === 1) {
+          // Swap DESCRIPTION.md to a symlink right after problem.json rename completes.
+          await unlink(descPath);
+          await symlink(externalFile, descPath);
+        }
+      },
+    });
+
+    const err = await swappedManager
+      .hydrateRemoteProblem({
+        provider: 'leetcode',
+        externalId: '1',
+        detail: makeProblemDetail({ title: 'Should Roll Back After Swap' }),
+      })
+      .catch((e: unknown) => e);
+
+    expect(renameCount).toBe(1);
+    expect(err).toBeInstanceOf(LeetxError);
+    expect((err as LeetxError).code).toBe('UNSAFE_PATH');
+    expect((await storage.readProblem(initial.problemDir)).title).toBe('Stable Before Rename Swap');
+    expect(await readFile(externalFile, 'utf8')).toBe('OUTSIDE_MD_SENTINEL');
+  });
+
+  it('reads examples.json only once during updateExistingRemoteProblem and handles missing examples.json', async () => {
+    const { root, storage, problems } = await makeWorkspace();
+    const initial = await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({ title: 'Single Snapshot' }),
+    });
+
+    const readTestCasesSpy = vi.spyOn(storage, 'readTestCases');
+    await problems.hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({
+        title: 'Single Snapshot v2',
+        examples: [
+          { id: 'ex-1', args: [[2, 7, 11, 15], 9], expected: [0, 1], comparisonMode: 'exact' },
+          { id: 'ex-2', args: [[3, 2, 4], 6], expected: [1, 2], comparisonMode: 'exact' },
+        ],
+      }),
+    });
+    expect(readTestCasesSpy).not.toHaveBeenCalled();
+
+    // Missing examples.json is treated as an empty suite and recreated cleanly.
+    const testsDir = path.join(initial.problemDir, 'tests');
+    await unlink(path.join(testsDir, EXAMPLES_TEST_FILE_NAME));
+    await unlink(path.join(testsDir, REMOTE_EXAMPLES_BASELINE_FILE_NAME));
+    const rehydrated = await new ProblemManager(root, storage).hydrateRemoteProblem({
+      provider: 'leetcode',
+      externalId: '1',
+      detail: makeProblemDetail({ title: 'Missing Examples Recreated' }),
+    });
+    expect(rehydrated.updatedFields).toContain('examples');
+    const recreated = await storage.readTestCases(testsDir, 'examples');
+    expect(recreated.cases).toHaveLength(1);
+  });
 });

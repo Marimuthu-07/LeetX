@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NOTES_FILE_NAME } from '../../src/config/defaults.js';
 import { ApproachMetadataSchema } from '../../src/config/schema.js';
 import { ApproachManager } from '../../src/core/approach-manager.js';
 import {
@@ -2404,5 +2405,108 @@ describe('Phase 3c.2 — Submission exclusive-create & WorkspaceManager defaultL
     expect(updated.defaultLanguage).toBe('python3');
     expect((await storage.readConfig()).defaultLanguage).toBe('python3');
     expect((await storage.readState()).activeLanguage).toBe('python3');
+  });
+
+  it('enforces .leetx directory containment on config/languages/state writes while preserving initialization when missing', async () => {
+    const outsideDir = await makeTempDir();
+    const sentinel = path.join(outsideDir, 'state.json');
+    await writeFile(sentinel, 'EXTERNAL_STATE_SENTINEL', 'utf8');
+
+    // 1. Missing .leetx initializes normally.
+    const freshRoot = await makeTempDir();
+    const freshStorage = new JsonStorageBackend(freshRoot);
+    const freshWorkspace = new WorkspaceManager(freshRoot, freshStorage);
+    await freshWorkspace.initWorkspace({ defaultLanguage: 'python3' });
+    expect((await freshStorage.readConfig()).defaultLanguage).toBe('python3');
+    expect((await freshStorage.readLanguageConfig()).enabled.length).toBeGreaterThan(0);
+    expect((await freshStorage.readState()).activeLanguage).toBe('python3');
+
+    // 2. Normal state write succeeds.
+    const prevState = await freshStorage.readState();
+    await freshStorage.writeState({ ...prevState, activeLanguage: 'cpp' });
+    expect((await freshStorage.readState()).activeLanguage).toBe('cpp');
+
+    // 3. Symlinked .leetx rejects writeConfig, writeLanguageConfig, and writeState without touching outsideDir.
+    const symlinkRoot = await makeTempDir();
+    const cfg = await freshStorage.readConfig();
+    const langCfg = await freshStorage.readLanguageConfig();
+    await symlink(outsideDir, path.join(symlinkRoot, '.leetx'));
+    const symlinkStorage = new JsonStorageBackend(symlinkRoot);
+
+    await expect(symlinkStorage.writeConfig(cfg)).rejects.toMatchObject({ code: 'UNSAFE_PATH' });
+    await expect(symlinkStorage.writeLanguageConfig(langCfg)).rejects.toMatchObject({
+      code: 'UNSAFE_PATH',
+    });
+    await expect(symlinkStorage.writeState(prevState)).rejects.toMatchObject({
+      code: 'UNSAFE_PATH',
+    });
+    expect(await readFile(sentinel, 'utf8')).toBe('EXTERNAL_STATE_SENTINEL');
+    expect(await pathExists(path.join(outsideDir, 'config.json'))).toBe(false);
+    expect(await pathExists(path.join(outsideDir, 'languages.json'))).toBe(false);
+  });
+
+  it('rejects symlinked notes.md across getNotesPath, readNotes, and appendNote while preserving normal notes behavior', async () => {
+    const outsideDir = await makeTempDir();
+    const outsideSecret = path.join(outsideDir, 'secret.txt');
+    await writeFile(outsideSecret, 'TOP_SECRET_OUTSIDE_NOTES', 'utf8');
+
+    const root = await makeTempDir();
+    const storage = new JsonStorageBackend(root);
+    const workspace = new WorkspaceManager(root, storage);
+    const problems = new ProblemManager(root, storage);
+    await workspace.initWorkspace({ defaultLanguage: 'python3' });
+    const picked = await problems.pickProblem({ id: 1, title: 'Two Sum' });
+
+    // Normal notes flow
+    const initial = await problems.readNotes(1);
+    expect(initial.content).toContain('Two Sum');
+    await problems.appendNote(1, 'Remember hash map');
+    const updated = await problems.readNotes(1);
+    expect(updated.content).toContain('Remember hash map');
+
+    // Replace notes.md with symlink -> all notes methods reject with UNSAFE_PATH
+    const notesPath = path.join(picked.problemDir, NOTES_FILE_NAME);
+    await unlink(notesPath);
+    await symlink(outsideSecret, notesPath);
+
+    await expect(problems.getNotesPath(1)).rejects.toMatchObject({ code: 'UNSAFE_PATH' });
+    const readErr = await problems.readNotes(1).catch((e: unknown) => e);
+    expect(readErr).toBeInstanceOf(LeetxError);
+    expect((readErr as LeetxError).code).toBe('UNSAFE_PATH');
+    expect(String(readErr)).not.toContain('TOP_SECRET_OUTSIDE_NOTES');
+    await expect(problems.appendNote(1, 'Should fail')).rejects.toMatchObject({
+      code: 'UNSAFE_PATH',
+    });
+    expect(await readFile(outsideSecret, 'utf8')).toBe('TOP_SECRET_OUTSIDE_NOTES');
+  });
+
+  it('validates approaches root and rejects symlinked approach directories in listApproaches', async () => {
+    const outsideDir = await makeTempDir();
+    const root = await makeTempDir();
+    const storage = new JsonStorageBackend(root);
+    const workspace = new WorkspaceManager(root, storage);
+    const problems = new ProblemManager(root, storage);
+    await workspace.initWorkspace({ defaultLanguage: 'python3' });
+    const picked = await problems.pickProblem({ id: 1, title: 'Two Sum' });
+    const approachesDir = path.join(picked.problemDir, 'approaches');
+
+    // Missing and empty approaches directory return [].
+    await rm(approachesDir, { recursive: true, force: true });
+    expect(await storage.listApproaches(approachesDir)).toEqual([]);
+    await mkdir(approachesDir, { recursive: true });
+    expect(await storage.listApproaches(approachesDir)).toEqual([]);
+
+    // Symlinked approach directory is rejected.
+    await symlink(outsideDir, path.join(approachesDir, 'evil-link'));
+    await expect(storage.listApproaches(approachesDir)).rejects.toMatchObject({
+      code: 'UNSAFE_PATH',
+    });
+
+    // Symlinked approaches root is rejected.
+    await rm(approachesDir, { recursive: true, force: true });
+    await symlink(outsideDir, approachesDir);
+    await expect(storage.listApproaches(approachesDir)).rejects.toMatchObject({
+      code: 'UNSAFE_PATH',
+    });
   });
 });

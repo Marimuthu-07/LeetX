@@ -17,15 +17,18 @@ function isJsonBody(bodyText: string): boolean {
   }
 }
 
+export function isCloudflareChallengeHeader(response: Response): boolean {
+  return response.headers.get('cf-mitigated')?.trim().toLowerCase() === 'challenge';
+}
+
 /**
  * Detects Cloudflare anti-bot challenges conservatively:
- * - Always honors the `cf-mitigated: challenge` response header.
+ * - Always honors the `cf-mitigated: challenge` response header (exact, trimmed, case-insensitive).
  * - Inspects body text for challenge markers only when the response is HTML or a non-2xx
  *   non-JSON response, never scanning valid 2xx JSON payloads.
  */
 export function isCloudflareChallengeResponse(response: Response, bodyText: string): boolean {
-  const cfMitigated = response.headers.get('cf-mitigated')?.toLowerCase() ?? '';
-  if (cfMitigated.includes('challenge')) {
+  if (isCloudflareChallengeHeader(response)) {
     return true;
   }
 

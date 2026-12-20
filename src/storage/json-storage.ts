@@ -36,7 +36,7 @@ import {
   StagedContainerCleanupError,
   WorkspaceNotInitializedError,
 } from '../core/errors.js';
-import { getConfigPath, getLanguagesPath, getStatePath } from '../utils/paths.js';
+import { getConfigPath, getLanguagesPath, getLeetxDir, getStatePath } from '../utils/paths.js';
 import {
   atomicWriteJson,
   isEnoentError,
@@ -119,6 +119,13 @@ export class JsonStorageBackend implements StorageBackend {
     this.removeEmptyDirFn = options?.removeEmptyDir ?? ((dirPath) => rmdir(dirPath));
   }
 
+  private async ensureSafeLeetxDir(): Promise<void> {
+    await verifyContainedDirectory(getLeetxDir(this.workspaceRoot), this.workspaceRoot, {
+      allowMissing: true,
+      allowBaseSymlink: true,
+    });
+  }
+
   async isInitialized(): Promise<boolean> {
     return pathExists(getConfigPath(this.workspaceRoot));
   }
@@ -136,6 +143,7 @@ export class JsonStorageBackend implements StorageBackend {
 
   async writeConfig(config: WorkspaceConfig): Promise<void> {
     const validated = WorkspaceConfigSchema.parse(config);
+    await this.ensureSafeLeetxDir();
     await atomicWriteJson(getConfigPath(this.workspaceRoot), validated);
   }
 
@@ -146,6 +154,7 @@ export class JsonStorageBackend implements StorageBackend {
 
   async writeLanguageConfig(config: LanguagesConfig): Promise<void> {
     const validated = LanguagesConfigSchema.parse(config);
+    await this.ensureSafeLeetxDir();
     await atomicWriteJson(getLanguagesPath(this.workspaceRoot), validated);
   }
 
@@ -156,6 +165,7 @@ export class JsonStorageBackend implements StorageBackend {
 
   async writeState(state: WorkspaceState): Promise<void> {
     const validated = WorkspaceStateSchema.parse(state);
+    await this.ensureSafeLeetxDir();
     await atomicWriteJson(getStatePath(this.workspaceRoot), validated);
   }
 
@@ -252,7 +262,11 @@ export class JsonStorageBackend implements StorageBackend {
   }
 
   async listApproaches(approachesRootDir: string): Promise<readonly StoredApproachRecord[]> {
-    if (!(await pathExists(approachesRootDir))) {
+    const dirCheck = await verifyContainedDirectory(approachesRootDir, this.workspaceRoot, {
+      allowMissing: true,
+      allowBaseSymlink: true,
+    });
+    if (!dirCheck.exists) {
       return [];
     }
 
@@ -260,12 +274,22 @@ export class JsonStorageBackend implements StorageBackend {
     const records: StoredApproachRecord[] = [];
 
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name.startsWith('.')) {
+      if (entry.name.startsWith('.')) {
         continue;
       }
       const approachDir = path.join(approachesRootDir, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new LeetxError(
+          'UNSAFE_PATH',
+          `Refusing to access symlinked approach directory "${approachDir}".`,
+        );
+      }
+      if (!entry.isDirectory()) {
+        continue;
+      }
       const metadataPath = path.join(approachDir, APPROACH_FILE_NAME);
-      if (!(await pathExists(metadataPath))) {
+      const targetCheck = await verifyRegularFileTarget(metadataPath, approachDir);
+      if (!targetCheck.exists) {
         continue;
       }
       const metadata = await this.readApproach(approachDir);

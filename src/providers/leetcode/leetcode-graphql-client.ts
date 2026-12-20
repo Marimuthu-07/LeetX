@@ -8,7 +8,10 @@ import {
   RemoteProviderUnavailableError,
   RemoteSchemaError,
 } from '../../core/errors.js';
-import { isCloudflareChallengeResponse } from './leetcode-cloudflare.js';
+import {
+  isCloudflareChallengeHeader,
+  isCloudflareChallengeResponse,
+} from './leetcode-cloudflare.js';
 
 export const LEETCODE_GRAPHQL_ENDPOINT = 'https://leetcode.com/graphql/';
 export const LEETCODE_REFERER = 'https://leetcode.com/';
@@ -404,8 +407,7 @@ export class LeetCodeGraphQLClient {
         };
       }
 
-      const cfMitigated = response.headers.get('cf-mitigated')?.toLowerCase() ?? '';
-      if (cfMitigated.includes('challenge')) {
+      if (isCloudflareChallengeHeader(response)) {
         safeCancelUnreadResponseBody(response);
         return {
           kind: 'html_challenge',
