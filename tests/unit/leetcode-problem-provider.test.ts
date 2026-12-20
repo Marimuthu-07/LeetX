@@ -10,6 +10,7 @@ import {
 } from '../../src/core/errors.js';
 import { LeetCodeProblemProvider as ExportedProvider } from '../../src/index.js';
 import {
+  DEFAULT_LEETCODE_MAX_RESPONSE_BYTES,
   LEETCODE_GRAPHQL_ENDPOINT,
   LEETCODE_REFERER,
   type FetchLike,
@@ -604,5 +605,43 @@ describe('LeetCodeProblemProvider', () => {
       fetch: async () => jsonResponse({ data: { wrongKey: {} } }),
     });
     await expect(schemaMismatchProvider.searchProblems({})).rejects.toThrow(RemoteSchemaError);
+  });
+
+  it('bounds GraphQL responses by default without requiring caller maxResponseBytes configuration', async () => {
+    let cancelCalls = 0;
+    let streamRef: ReadableStream<Uint8Array> | undefined;
+    const overHalf = new Uint8Array(DEFAULT_LEETCODE_MAX_RESPONSE_BYTES / 2 + 1).fill(0x61);
+    const marker = new TextEncoder().encode(`{"data":{"secret":"${SENTINEL_SESSION}","a":"`);
+
+    const fetchMock = vi.fn<FetchLike>(async () => {
+      const pending = [marker, overHalf, overHalf];
+      streamRef = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const next = pending.shift();
+          if (next) {
+            controller.enqueue(next);
+          }
+        },
+        cancel() {
+          cancelCalls += 1;
+        },
+      });
+      return new Response(streamRef, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const provider = new LeetCodeProblemProvider({ fetch: fetchMock });
+    const err = await provider.searchProblems({}).catch((e: unknown) => e);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cancelCalls).toBe(1);
+    expect(streamRef?.locked).toBe(false);
+    expect(err).toBeInstanceOf(RemoteSchemaError);
+    expect((err as RemoteSchemaError).message).toContain(
+      `${DEFAULT_LEETCODE_MAX_RESPONSE_BYTES}-byte`,
+    );
+    expect(String(err)).not.toContain(SENTINEL_SESSION);
   });
 });

@@ -18,8 +18,10 @@ import {
 import { isCloudflareChallengeResponse } from './leetcode-cloudflare.js';
 import {
   DEFAULT_GRAPHQL_TIMEOUT_MS,
+  DEFAULT_LEETCODE_MAX_RESPONSE_BYTES,
   DEFAULT_LEETCODE_USER_AGENT,
   isPlainRecord,
+  readBoundedResponseText,
   type FetchLike,
 } from './leetcode-graphql-client.js';
 import { validateLeetCodeSlugInput } from './leetcode-graphql-queries.js';
@@ -47,6 +49,7 @@ export interface LeetCodeSubmissionClientOptions {
   readonly fetch?: FetchLike | undefined;
   readonly timeoutMs?: number | undefined;
   readonly userAgent?: string | undefined;
+  readonly maxResponseBytes?: number | undefined;
 }
 
 export interface LeetCodeSubmissionRequest {
@@ -178,93 +181,53 @@ function validateTypedCode(rawCode: string): string {
   return rawCode;
 }
 
-async function readResponseText(response: Response, signal: AbortSignal): Promise<string> {
-  if (signal.aborted) {
-    if (response.body && !response.body.locked) {
-      void response.body.cancel().catch(() => {});
-    }
-    throw new DOMException('The operation was aborted.', 'AbortError');
+function safeCancelUnreadResponseBody(response: Response): void {
+  const body = response.body;
+  if (!body || body.locked) {
+    return;
   }
-
-  if (response.body === null || response.body === undefined) {
-    return await new Promise<string>((resolve, reject) => {
-      const cleanup = () => {
-        signal.removeEventListener('abort', onAbort);
-      };
-
-      const onAbort = () => {
-        cleanup();
-        reject(new DOMException('The operation was aborted.', 'AbortError'));
-      };
-
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      try {
-        response.text().then(
-          (text) => {
-            cleanup();
-            resolve(text);
-          },
-          (error: unknown) => {
-            cleanup();
-            reject(error);
-          },
-        );
-      } catch (error) {
-        cleanup();
-        reject(error);
-      }
-    });
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8');
-  const chunks: string[] = [];
-
-  let rejectOnAbort: ((error: Error) => void) | undefined;
-  const abortPromise = new Promise<never>((_resolve, reject) => {
-    rejectOnAbort = reject;
-  });
-  abortPromise.catch(() => {});
-
-  const onAbort = () => {
-    void reader.cancel().catch(() => {});
-    rejectOnAbort?.(new DOMException('The operation was aborted.', 'AbortError'));
-  };
-
-  signal.addEventListener('abort', onAbort, { once: true });
-
   try {
-    while (true) {
-      if (signal.aborted) {
-        throw new DOMException('The operation was aborted.', 'AbortError');
-      }
-
-      const readPromise = reader.read();
-      readPromise.catch(() => {});
-
-      const { done, value } = await Promise.race([readPromise, abortPromise]);
-      if (signal.aborted) {
-        throw new DOMException('The operation was aborted.', 'AbortError');
-      }
-      if (done) {
-        break;
-      }
-      if (value !== undefined) {
-        chunks.push(decoder.decode(value, { stream: true }));
-      }
-    }
-
-    chunks.push(decoder.decode());
-    return chunks.join('');
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-    try {
-      reader.releaseLock();
-    } catch {
-      // Ignore if lock was already released.
-    }
+    void Promise.resolve(body.cancel()).catch(() => {});
+  } catch {
+    // Ignore synchronous cancellation failures.
   }
+}
+
+function classifySubmissionBodyReadFailure(
+  status: number,
+  timedOut: boolean,
+  reason: string,
+): LeetCodeSubmissionRawResult {
+  if (status === 429) {
+    return {
+      kind: 'rate_limited',
+      status: 429,
+      reason: 'LeetCode rate-limited the submission request (HTTP 429).',
+    };
+  }
+  if (status === 400 || status === 422) {
+    return {
+      kind: 'submission_rejected',
+      status,
+      reason: `LeetCode rejected the submission (HTTP ${status}).`,
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      kind: 'http_error',
+      status,
+      reason:
+        status === 403
+          ? 'LeetCode rejected the submission request with HTTP 403.'
+          : 'LeetCode returned HTTP 401 without conclusive session rejection details.',
+    };
+  }
+  return {
+    kind: 'body_read_error',
+    status,
+    timedOut,
+    reason,
+  };
 }
 
 function hasUnexpectedNonJsonContentType(contentType: string): boolean {
@@ -359,6 +322,7 @@ export class LeetCodeSubmissionClient {
   private readonly fetchFn: FetchLike;
   private readonly timeoutMs: number;
   private readonly userAgent: string;
+  private readonly maxResponseBytes: number;
 
   constructor(options: LeetCodeSubmissionClientOptions = {}) {
     this.fetchFn = options.fetch ?? globalThis.fetch;
@@ -369,8 +333,19 @@ export class LeetCodeSubmissionClient {
         'leetcode',
       );
     }
+    const maxResponseBytes =
+      options.maxResponseBytes === undefined
+        ? DEFAULT_LEETCODE_MAX_RESPONSE_BYTES
+        : options.maxResponseBytes;
+    if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes <= 0) {
+      throw new ProviderConfigurationError(
+        'LeetCode submission maxResponseBytes must be a positive safe integer.',
+        'leetcode',
+      );
+    }
     this.timeoutMs = timeoutMs;
     this.userAgent = options.userAgent ?? DEFAULT_LEETCODE_USER_AGENT;
+    this.maxResponseBytes = maxResponseBytes;
   }
 
   async submitRaw(request: LeetCodeSubmissionRequest): Promise<LeetCodeSubmissionRawResult> {
@@ -441,9 +416,7 @@ export class LeetCodeSubmissionClient {
         response.type === 'opaqueredirect' ||
         (response.status >= 300 && response.status < 400)
       ) {
-        if (response.body && !response.body.locked) {
-          void response.body.cancel().catch(() => {});
-        }
+        safeCancelUnreadResponseBody(response);
         const status = response.status > 0 ? response.status : undefined;
         return {
           kind: 'redirect',
@@ -455,42 +428,38 @@ export class LeetCodeSubmissionClient {
         };
       }
 
+      if (response.headers.get('cf-mitigated')?.trim().toLowerCase() === 'challenge') {
+        safeCancelUnreadResponseBody(response);
+        return {
+          kind: 'cloudflare_challenge',
+          status: response.status,
+          reason: 'LeetCode blocked the submission request with an anti-bot or Cloudflare challenge.',
+        };
+      }
+
       try {
-        bodyText = await readResponseText(response, controller.signal);
+        const readResult = await readBoundedResponseText(
+          response,
+          controller.signal,
+          this.maxResponseBytes,
+        );
+        if (readResult.kind === 'too_large') {
+          return classifySubmissionBodyReadFailure(
+            response.status,
+            false,
+            `LeetCode submission response exceeded the ${this.maxResponseBytes}-byte size limit after dispatch; the submission may have been received and processed remotely. Check your remote submissions before attempting to resubmit.`,
+          );
+        }
+        bodyText = readResult.text;
       } catch {
         const isTimeout = timedOut || controller.signal.aborted;
-        if (response.status === 429) {
-          return {
-            kind: 'rate_limited',
-            status: 429,
-            reason: 'LeetCode rate-limited the submission request (HTTP 429).',
-          };
-        }
-        if (response.status === 400 || response.status === 422) {
-          return {
-            kind: 'submission_rejected',
-            status: response.status,
-            reason: `LeetCode rejected the submission (HTTP ${response.status}).`,
-          };
-        }
-        if (response.status === 401 || response.status === 403) {
-          return {
-            kind: 'http_error',
-            status: response.status,
-            reason:
-              response.status === 403
-                ? 'LeetCode rejected the submission request with HTTP 403.'
-                : 'LeetCode returned HTTP 401 without conclusive session rejection details.',
-          };
-        }
-        return {
-          kind: 'body_read_error',
-          status: response.status,
-          timedOut: isTimeout,
-          reason: isTimeout
+        return classifySubmissionBodyReadFailure(
+          response.status,
+          isTimeout,
+          isTimeout
             ? 'Timed out while reading LeetCode submission response after dispatch; the submission may have been received and processed remotely. Check your remote submissions before attempting to resubmit.'
             : 'Failed to read LeetCode submission response after dispatch; the submission may have been received and processed remotely. Check your remote submissions before attempting to resubmit.',
-        };
+        );
       }
     } finally {
       clearTimeout(timer);

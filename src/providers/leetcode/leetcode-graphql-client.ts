@@ -13,6 +13,7 @@ import { isCloudflareChallengeResponse } from './leetcode-cloudflare.js';
 export const LEETCODE_GRAPHQL_ENDPOINT = 'https://leetcode.com/graphql/';
 export const LEETCODE_REFERER = 'https://leetcode.com/';
 export const DEFAULT_GRAPHQL_TIMEOUT_MS = 10_000;
+export const DEFAULT_LEETCODE_MAX_RESPONSE_BYTES = 1024 * 1024;
 export const DEFAULT_LEETCODE_USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -41,10 +42,29 @@ export interface LeetCodeGraphQLClientOptions {
   readonly maxResponseBytes?: number | undefined;
 }
 
-class ResponseSizeLimitError extends Error {
-  constructor() {
-    super('LeetCode GraphQL response exceeded the maximum allowed size.');
-    this.name = 'ResponseSizeLimitError';
+export type BoundedResponseTextResult =
+  | { readonly kind: 'ok'; readonly text: string }
+  | { readonly kind: 'too_large' };
+
+function validateMaxResponseBytes(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new ProviderConfigurationError(
+      `${label} must be a positive safe integer.`,
+      'leetcode',
+    );
+  }
+  return value;
+}
+
+function safeCancelUnreadResponseBody(response: Response): void {
+  const body = response.body;
+  if (!body || body.locked) {
+    return;
+  }
+  try {
+    void Promise.resolve(body.cancel()).catch(() => {});
+  } catch {
+    // Ignore synchronous cancellation failures.
   }
 }
 
@@ -136,56 +156,44 @@ function validateHttpsEndpoint(rawEndpoint: string): string {
   return LEETCODE_GRAPHQL_ENDPOINT;
 }
 
-async function readResponseText(
+/**
+ * Reads a Fetch response body as UTF-8 text while enforcing a strict byte limit,
+ * handling aborts, cancelling oversized/aborted streams safely, and always releasing reader locks.
+ * Never falls back to unbounded `response.text()`.
+ */
+export async function readBoundedResponseText(
   response: Response,
   signal: AbortSignal,
-  maxBytes?: number,
-): Promise<string> {
+  maxBytes: number = DEFAULT_LEETCODE_MAX_RESPONSE_BYTES,
+): Promise<BoundedResponseTextResult> {
+  const limit = validateMaxResponseBytes(maxBytes, 'LeetCode response maxResponseBytes');
+
   if (signal.aborted) {
-    if (response.body && !response.body.locked) {
-      void response.body.cancel().catch(() => {});
-    }
+    safeCancelUnreadResponseBody(response);
     throw new DOMException('The operation was aborted.', 'AbortError');
   }
 
   if (response.body === null || response.body === undefined) {
-    if (maxBytes !== undefined) {
-      return '';
-    }
-    return await new Promise<string>((resolve, reject) => {
-      const cleanup = () => {
-        signal.removeEventListener('abort', onAbort);
-      };
-
-      const onAbort = () => {
-        cleanup();
-        reject(new DOMException('The operation was aborted.', 'AbortError'));
-      };
-
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      try {
-        response.text().then(
-          (text) => {
-            cleanup();
-            resolve(text);
-          },
-          (error: unknown) => {
-            cleanup();
-            reject(error);
-          },
-        );
-      } catch (error) {
-        cleanup();
-        reject(error);
-      }
-    });
+    return { kind: 'ok', text: '' };
   }
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   const chunks: string[] = [];
   let totalBytes = 0;
+  let cancelAttempted = false;
+
+  const cancelReaderOnce = () => {
+    if (cancelAttempted) {
+      return;
+    }
+    cancelAttempted = true;
+    try {
+      void Promise.resolve(reader.cancel()).catch(() => {});
+    } catch {
+      // Ignore synchronous cancellation failures.
+    }
+  };
 
   let rejectOnAbort: ((error: Error) => void) | undefined;
   const abortPromise = new Promise<never>((_resolve, reject) => {
@@ -194,7 +202,7 @@ async function readResponseText(
   abortPromise.catch(() => {});
 
   const onAbort = () => {
-    void reader.cancel().catch(() => {});
+    cancelReaderOnce();
     rejectOnAbort?.(new DOMException('The operation was aborted.', 'AbortError'));
   };
 
@@ -203,7 +211,7 @@ async function readResponseText(
   try {
     while (true) {
       if (signal.aborted) {
-        void reader.cancel().catch(() => {});
+        cancelReaderOnce();
         throw new DOMException('The operation was aborted.', 'AbortError');
       }
 
@@ -212,26 +220,24 @@ async function readResponseText(
 
       const { done, value } = await Promise.race([readPromise, abortPromise]);
       if (signal.aborted) {
-        void reader.cancel().catch(() => {});
+        cancelReaderOnce();
         throw new DOMException('The operation was aborted.', 'AbortError');
       }
       if (done) {
         break;
       }
       if (value !== undefined) {
-        if (maxBytes !== undefined) {
-          totalBytes += value.byteLength;
-          if (totalBytes > maxBytes) {
-            void reader.cancel().catch(() => {});
-            throw new ResponseSizeLimitError();
-          }
+        totalBytes += value.byteLength;
+        if (totalBytes > limit) {
+          cancelReaderOnce();
+          return { kind: 'too_large' };
         }
         chunks.push(decoder.decode(value, { stream: true }));
       }
     }
 
     chunks.push(decoder.decode());
-    return chunks.join('');
+    return { kind: 'ok', text: chunks.join('') };
   } finally {
     signal.removeEventListener('abort', onAbort);
     try {
@@ -298,7 +304,7 @@ export class LeetCodeGraphQLClient {
   private readonly fetchFn: FetchLike;
   private readonly timeoutMs: number;
   private readonly userAgent: string;
-  private readonly maxResponseBytes?: number | undefined;
+  private readonly maxResponseBytes: number;
 
   constructor(options: LeetCodeGraphQLClientOptions = {}) {
     this.endpoint = validateHttpsEndpoint(options.endpoint ?? LEETCODE_GRAPHQL_ENDPOINT);
@@ -310,17 +316,16 @@ export class LeetCodeGraphQLClient {
         'leetcode',
       );
     }
-    if (options.maxResponseBytes !== undefined) {
-      if (!Number.isSafeInteger(options.maxResponseBytes) || options.maxResponseBytes <= 0) {
-        throw new ProviderConfigurationError(
-          'LeetCode GraphQL maxResponseBytes must be a positive integer.',
-          'leetcode',
-        );
-      }
-    }
+    const maxResponseBytes =
+      options.maxResponseBytes === undefined
+        ? DEFAULT_LEETCODE_MAX_RESPONSE_BYTES
+        : options.maxResponseBytes;
+    this.maxResponseBytes = validateMaxResponseBytes(
+      maxResponseBytes,
+      'LeetCode GraphQL maxResponseBytes',
+    );
     this.timeoutMs = timeoutMs;
     this.userAgent = options.userAgent ?? DEFAULT_LEETCODE_USER_AGENT;
-    this.maxResponseBytes = options.maxResponseBytes;
   }
 
   async executeRaw(request: LeetCodeGraphQLRequest): Promise<LeetCodeGraphQLRawResult> {
@@ -387,9 +392,7 @@ export class LeetCodeGraphQLClient {
         response.type === 'opaqueredirect' ||
         (response.status >= 300 && response.status < 400)
       ) {
-        if (response.body && !response.body.locked) {
-          void response.body.cancel().catch(() => {});
-        }
+        safeCancelUnreadResponseBody(response);
         const status = response.status > 0 ? response.status : undefined;
         return {
           kind: 'redirect',
@@ -403,9 +406,7 @@ export class LeetCodeGraphQLClient {
 
       const cfMitigated = response.headers.get('cf-mitigated')?.toLowerCase() ?? '';
       if (cfMitigated.includes('challenge')) {
-        if (response.body && !response.body.locked) {
-          void response.body.cancel().catch(() => {});
-        }
+        safeCancelUnreadResponseBody(response);
         return {
           kind: 'html_challenge',
           status: response.status,
@@ -414,9 +415,12 @@ export class LeetCodeGraphQLClient {
       }
 
       try {
-        bodyText = await readResponseText(response, controller.signal, this.maxResponseBytes);
-      } catch (error) {
-        if (error instanceof ResponseSizeLimitError) {
+        const readResult = await readBoundedResponseText(
+          response,
+          controller.signal,
+          this.maxResponseBytes,
+        );
+        if (readResult.kind === 'too_large') {
           if (response.status === 429) {
             return {
               kind: 'rate_limited',
@@ -430,6 +434,8 @@ export class LeetCodeGraphQLClient {
             reason: `LeetCode GraphQL response exceeded the ${this.maxResponseBytes}-byte size limit.`,
           };
         }
+        bodyText = readResult.text;
+      } catch {
         const isTimeout = timedOut || controller.signal.aborted;
         if (response.status === 429) {
           return {

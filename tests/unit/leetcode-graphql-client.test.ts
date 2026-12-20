@@ -8,9 +8,11 @@ import {
 } from '../../src/core/errors.js';
 import { LeetCodeGraphQLClient as ExportedClient } from '../../src/index.js';
 import {
+  DEFAULT_LEETCODE_MAX_RESPONSE_BYTES,
   LEETCODE_GRAPHQL_ENDPOINT,
   LEETCODE_REFERER,
   LeetCodeGraphQLClient,
+  readBoundedResponseText,
   type FetchLike,
 } from '../../src/providers/leetcode/leetcode-graphql-client.js';
 
@@ -536,5 +538,150 @@ describe('LeetCodeGraphQLClient', () => {
       hasSessionRejectionEvidence: true,
     });
     expect(JSON.stringify(rawAuthResult)).not.toContain(SENTINEL_SESSION);
+  });
+
+  it('applies DEFAULT_LEETCODE_MAX_RESPONSE_BYTES by default, validates safe integer bounds, handles null bodies safely, and swallows cancel failures', async () => {
+    expect(DEFAULT_LEETCODE_MAX_RESPONSE_BYTES).toBe(1024 * 1024);
+
+    for (const invalid of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      null,
+    ]) {
+      expect(
+        () =>
+          new LeetCodeGraphQLClient({
+            maxResponseBytes: invalid as unknown as number,
+          }),
+      ).toThrow(ProviderConfigurationError);
+    }
+
+    // Default limit allows response strictly within 1 MiB.
+    const prefix = '{"data":{"pad":"';
+    const suffix = '"}}';
+    const okPayload = `${prefix}${'a'.repeat(DEFAULT_LEETCODE_MAX_RESPONSE_BYTES - prefix.length - suffix.length)}${suffix}`;
+    expect(Buffer.byteLength(okPayload, 'utf8')).toBe(DEFAULT_LEETCODE_MAX_RESPONSE_BYTES);
+    const okDefaultClient = new LeetCodeGraphQLClient({
+      fetch: async () =>
+        new Response(okPayload, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    const okData = await okDefaultClient.execute({ query: 'query { pad }' });
+    expect(typeof okData['pad']).toBe('string');
+
+    // Default limit cancels oversized streams, releases reader lock, and does not leak payload content.
+    let defaultCancelCalls = 0;
+    let defaultStreamRef: ReadableStream<Uint8Array> | undefined;
+    const overChunk = new Uint8Array(DEFAULT_LEETCODE_MAX_RESPONSE_BYTES / 2 + 1).fill(0x61);
+    const markerChunk = new TextEncoder().encode(`{"data":{"secret":"${SENTINEL_SESSION}","a":"`);
+    const defaultOversizedClient = new LeetCodeGraphQLClient({
+      fetch: async () => {
+        const pending = [markerChunk, overChunk, overChunk];
+        defaultStreamRef = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const next = pending.shift();
+            if (next) {
+              controller.enqueue(next);
+            }
+          },
+          cancel() {
+            defaultCancelCalls += 1;
+          },
+        });
+        return new Response(defaultStreamRef, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+    const rawOversized = await defaultOversizedClient.executeRaw({ query: 'query { pad }' });
+    expect(defaultCancelCalls).toBe(1);
+    expect(defaultStreamRef?.locked).toBe(false);
+    expect(rawOversized.kind).toBe('response_too_large');
+    expect(JSON.stringify(rawOversized)).not.toContain(SENTINEL_SESSION);
+    if (rawOversized.kind === 'response_too_large') {
+      expect(rawOversized.reason).toContain(`${DEFAULT_LEETCODE_MAX_RESPONSE_BYTES}-byte`);
+    }
+
+    // Null response body never calls response.text() under the default limit.
+    const textSpy = vi.fn(async () => `${'x'.repeat(DEFAULT_LEETCODE_MAX_RESPONSE_BYTES + 1)}${SENTINEL_SESSION}`);
+    const nullBodyResponse = {
+      type: 'basic',
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      body: null,
+      text: textSpy,
+    } as unknown as Response;
+    const nullBodyResult = await readBoundedResponseText(
+      nullBodyResponse,
+      new AbortController().signal,
+    );
+    expect(nullBodyResult).toEqual({ kind: 'ok', text: '' });
+    expect(textSpy).not.toHaveBeenCalled();
+
+    // Shared reader handles invalid maxBytes directly.
+    await expect(
+      readBoundedResponseText(
+        new Response('ok'),
+        new AbortController().signal,
+        Number.NaN,
+      ),
+    ).rejects.toThrow(ProviderConfigurationError);
+
+    // Rejecting and synchronously throwing cancel() do not cause unhandled rejections or leave locks held.
+    let rejectingCancelCalls = 0;
+    const rejectingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(64).fill(0x61));
+      },
+      cancel() {
+        rejectingCancelCalls += 1;
+        return Promise.reject(new Error(`cancel failed ${SENTINEL_SESSION}`));
+      },
+    });
+    const rejectingResult = await readBoundedResponseText(
+      new Response(rejectingStream),
+      new AbortController().signal,
+      32,
+    );
+    expect(rejectingResult).toEqual({ kind: 'too_large' });
+    expect(rejectingCancelCalls).toBe(1);
+    expect(rejectingStream.locked).toBe(false);
+
+    let throwingCancelCalls = 0;
+    let mockLockReleased = false;
+    const throwingCancelResponse = {
+      body: {
+        locked: false,
+        getReader() {
+          return {
+            async read() {
+              return { done: false, value: new Uint8Array(64).fill(0x61) };
+            },
+            cancel() {
+              throwingCancelCalls += 1;
+              throw new Error(`sync cancel failure ${SENTINEL_CSRF}`);
+            },
+            releaseLock() {
+              mockLockReleased = true;
+            },
+          };
+        },
+      },
+    } as unknown as Response;
+    const throwingResult = await readBoundedResponseText(
+      throwingCancelResponse,
+      new AbortController().signal,
+      32,
+    );
+    expect(throwingResult).toEqual({ kind: 'too_large' });
+    expect(throwingCancelCalls).toBe(1);
+    expect(mockLockReleased).toBe(true);
   });
 });

@@ -13,6 +13,7 @@ import {
 } from '../../core/errors.js';
 import {
   DEFAULT_GRAPHQL_TIMEOUT_MS,
+  DEFAULT_LEETCODE_MAX_RESPONSE_BYTES,
   isPlainRecord,
   LeetCodeGraphQLClient,
   matchesSessionRejectionPattern,
@@ -29,7 +30,7 @@ export const DEFAULT_SUBMISSION_STATUS_TIMEOUT_MS = DEFAULT_GRAPHQL_TIMEOUT_MS;
 /**
  * Maximum allowed response body size (1 MiB) for LeetCode submission status responses.
  */
-export const MAX_SUBMISSION_STATUS_RESPONSE_BYTES = 1024 * 1024;
+export const MAX_SUBMISSION_STATUS_RESPONSE_BYTES = DEFAULT_LEETCODE_MAX_RESPONSE_BYTES;
 
 const POSITIVE_DECIMAL_ID_REGEX = /^[1-9]\d*$/;
 

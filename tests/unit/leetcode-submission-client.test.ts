@@ -19,7 +19,10 @@ import {
   RemoteRateLimitError as ExportedRateLimitError,
   RemoteSubmissionOutcomeUnknownError as ExportedOutcomeUnknownError,
 } from '../../src/index.js';
-import type { FetchLike } from '../../src/providers/leetcode/leetcode-graphql-client.js';
+import {
+  DEFAULT_LEETCODE_MAX_RESPONSE_BYTES,
+  type FetchLike,
+} from '../../src/providers/leetcode/leetcode-graphql-client.js';
 import {
   buildLeetCodeSubmissionUrl,
   LeetCodeSubmissionClient,
@@ -759,5 +762,195 @@ describe('LeetCodeSubmissionClient', () => {
     expect(notFound404Err).toBeInstanceOf(RemoteProviderUnavailableError);
     expect((notFound404Err as RemoteProviderUnavailableError).httpStatus).toBe(404);
     assertNoSecretsInError(notFound404Err);
+  });
+
+  it('validates maxResponseBytes, enforces default and custom limits, cancels oversized streams, and preserves ambiguous outcome semantics without retries', async () => {
+    for (const invalid of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      null,
+    ]) {
+      expect(
+        () =>
+          new LeetCodeSubmissionClient({
+            maxResponseBytes: invalid as unknown as number,
+          }),
+      ).toThrow(ProviderConfigurationError);
+    }
+
+    // 1. Custom limit: oversized HTTP 200 is cancelled, lock released, never treated as success, no retry.
+    let cancelCalls = 0;
+    let streamRef: ReadableStream<Uint8Array> | undefined;
+    const oversized200Fetch = vi.fn<FetchLike>(async () => {
+      const pending = [
+        new TextEncoder().encode('{"submission_id": 123456, "pad":"'),
+        new TextEncoder().encode(`${'x'.repeat(128)}${SENTINEL_SESSION}${SENTINEL_CODE}"}`),
+      ];
+      streamRef = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const next = pending.shift();
+          if (next) {
+            controller.enqueue(next);
+          }
+        },
+        cancel() {
+          cancelCalls += 1;
+        },
+      });
+      return new Response(streamRef, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const err200 = await new LeetCodeSubmissionClient({
+      fetch: oversized200Fetch,
+      maxResponseBytes: 40,
+    })
+      .submit(makeRequest())
+      .catch((e: unknown) => e);
+
+    expect(oversized200Fetch).toHaveBeenCalledTimes(1);
+    expect(cancelCalls).toBe(1);
+    expect(streamRef?.locked).toBe(false);
+    expect(err200).toBeInstanceOf(RemoteSubmissionOutcomeUnknownError);
+    expect(err200).not.toBeInstanceOf(RemoteSubmissionError);
+    expect((err200 as RemoteSubmissionOutcomeUnknownError).httpStatus).toBe(200);
+    expect((err200 as RemoteSubmissionOutcomeUnknownError).message).toContain(
+      'may have been received and processed remotely',
+    );
+    expect((err200 as RemoteSubmissionOutcomeUnknownError).message).toContain('40-byte');
+    assertNoSecretsInError(err200);
+
+    // 2. Default 1 MiB limit applies when maxResponseBytes is omitted.
+    let defaultCancelCalls = 0;
+    let defaultStreamRef: ReadableStream<Uint8Array> | undefined;
+    const overHalf = new Uint8Array(DEFAULT_LEETCODE_MAX_RESPONSE_BYTES / 2 + 1).fill(0x61);
+    const defaultOversizedFetch = vi.fn<FetchLike>(async () => {
+      const pending = [overHalf, overHalf];
+      defaultStreamRef = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const next = pending.shift();
+          if (next) {
+            controller.enqueue(next);
+          }
+        },
+        cancel() {
+          defaultCancelCalls += 1;
+        },
+      });
+      return new Response(defaultStreamRef, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    const defaultErr = await new LeetCodeSubmissionClient({ fetch: defaultOversizedFetch })
+      .submit(makeRequest())
+      .catch((e: unknown) => e);
+    expect(defaultOversizedFetch).toHaveBeenCalledTimes(1);
+    expect(defaultCancelCalls).toBe(1);
+    expect(defaultStreamRef?.locked).toBe(false);
+    expect(defaultErr).toBeInstanceOf(RemoteSubmissionOutcomeUnknownError);
+    expect((defaultErr as RemoteSubmissionOutcomeUnknownError).message).toContain(
+      `${DEFAULT_LEETCODE_MAX_RESPONSE_BYTES}-byte`,
+    );
+    assertNoSecretsInError(defaultErr);
+
+    // 3. Oversized HTTP 5xx remains ambiguous; oversized 429 and 400/422 retain their classifications.
+    const makeOversizedFetch = (status: number) =>
+      vi.fn<FetchLike>(async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new Uint8Array(128).fill(0x78));
+          },
+        });
+        return new Response(stream, {
+          status,
+          headers: { 'content-type': 'application/json' },
+        });
+      });
+
+    const fetch503 = makeOversizedFetch(503);
+    const err503 = await new LeetCodeSubmissionClient({ fetch: fetch503, maxResponseBytes: 32 })
+      .submit(makeRequest())
+      .catch((e: unknown) => e);
+    expect(fetch503).toHaveBeenCalledTimes(1);
+    expect(err503).toBeInstanceOf(RemoteSubmissionOutcomeUnknownError);
+    expect((err503 as RemoteSubmissionOutcomeUnknownError).httpStatus).toBe(503);
+    assertNoSecretsInError(err503);
+
+    const fetch429 = makeOversizedFetch(429);
+    const err429 = await new LeetCodeSubmissionClient({ fetch: fetch429, maxResponseBytes: 32 })
+      .submit(makeRequest())
+      .catch((e: unknown) => e);
+    expect(fetch429).toHaveBeenCalledTimes(1);
+    expect(err429).toBeInstanceOf(RemoteRateLimitError);
+    assertNoSecretsInError(err429);
+
+    for (const rejectStatus of [400, 422]) {
+      const fetchReject = makeOversizedFetch(rejectStatus);
+      const errReject = await new LeetCodeSubmissionClient({
+        fetch: fetchReject,
+        maxResponseBytes: 32,
+      })
+        .submit(makeRequest())
+        .catch((e: unknown) => e);
+      expect(fetchReject).toHaveBeenCalledTimes(1);
+      expect(errReject).toBeInstanceOf(RemoteSubmissionError);
+      assertNoSecretsInError(errReject);
+    }
+  });
+
+  it('detects cf-mitigated: challenge case-insensitively before reading the body and cancels unread streams safely', async () => {
+    for (const testCase of [
+      { status: 403, headerValue: 'challenge' },
+      { status: 200, headerValue: 'CHALLENGE' },
+      { status: 503, headerValue: '  Challenge  ' },
+    ]) {
+      const getReaderSpy = vi.fn(() => {
+        throw new Error('Should not consume cf-mitigated challenge body');
+      });
+      const textSpy = vi.fn(async () => {
+        throw new Error('Should not call text() on cf-mitigated challenge body');
+      });
+      const cancelSpy = vi.fn(async () => {
+        if (testCase.status === 503) {
+          throw new Error(`cancel rejected ${SENTINEL_SESSION}`);
+        }
+      });
+
+      const challengeResponse = {
+        type: 'basic',
+        status: testCase.status,
+        headers: new Headers({
+          'content-type': 'text/html',
+          'cf-mitigated': testCase.headerValue,
+        }),
+        body: {
+          locked: false,
+          getReader: getReaderSpy,
+          cancel: cancelSpy,
+        },
+        text: textSpy,
+      } as unknown as Response;
+
+      const fetchMock = vi.fn<FetchLike>(async () => challengeResponse);
+      const err = await new LeetCodeSubmissionClient({ fetch: fetchMock })
+        .submit(makeRequest())
+        .catch((e: unknown) => e);
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(getReaderSpy).not.toHaveBeenCalled();
+      expect(textSpy).not.toHaveBeenCalled();
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(err).toBeInstanceOf(RemoteChallengeError);
+      expect((err as RemoteChallengeError).code).toBe('REMOTE_CHALLENGE');
+      expect((err as RemoteChallengeError).httpStatus).toBe(testCase.status);
+      assertNoSecretsInError(err);
+    }
   });
 });

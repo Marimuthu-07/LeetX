@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { LeetCodeSessionCredentials } from '../../src/auth/auth-status.js';
 import { AuthValidationError, LeetxError } from '../../src/core/errors.js';
+import { DEFAULT_LEETCODE_MAX_RESPONSE_BYTES } from '../../src/providers/leetcode/leetcode-graphql-client.js';
 import {
   LEETCODE_GRAPHQL_ENDPOINT,
   LEETCODE_REFERER,
@@ -378,5 +379,46 @@ describe('LeetCodeSessionValidator', () => {
       expect(JSON.stringify(result), scenario.label).not.toContain(SENTINEL_CSRF);
       expect(result.reason ?? '', scenario.label).not.toContain('Upstream resolver timeout');
     }
+  });
+
+  it('bounds GraphQL responses by default without requiring caller maxResponseBytes configuration', async () => {
+    let cancelCalls = 0;
+    let streamRef: ReadableStream<Uint8Array> | undefined;
+    const overHalf = new Uint8Array(DEFAULT_LEETCODE_MAX_RESPONSE_BYTES / 2 + 1).fill(0x61);
+    const marker = new TextEncoder().encode(`{"data":{"userStatus":{"username":"${SENTINEL_SESSION}","a":"`);
+
+    const fetchMock = vi.fn<FetchLike>(async () => {
+      const pending = [marker, overHalf, overHalf];
+      streamRef = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const next = pending.shift();
+          if (next) {
+            controller.enqueue(next);
+          }
+        },
+        cancel() {
+          cancelCalls += 1;
+        },
+      });
+      return new Response(streamRef, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const validator = new LeetCodeSessionValidator({
+      fetch: fetchMock,
+      now: () => new Date('2026-12-20T12:00:00.000Z'),
+    });
+    const result = await validator.validate(makeCreds());
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cancelCalls).toBe(1);
+    expect(streamRef?.locked).toBe(false);
+    expect(result.state).toBe('unverified');
+    expect(result.authenticated).toBe(false);
+    expect(result.reason).toContain(`${DEFAULT_LEETCODE_MAX_RESPONSE_BYTES}-byte`);
+    expect(JSON.stringify(result)).not.toContain(SENTINEL_SESSION);
+    expect(JSON.stringify(result)).not.toContain(SENTINEL_CSRF);
   });
 });

@@ -11,6 +11,7 @@ import {
   SessionExpiredError,
 } from '../../src/core/errors.js';
 import {
+  DEFAULT_LEETCODE_MAX_RESPONSE_BYTES,
   LEETCODE_GRAPHQL_ENDPOINT,
   LEETCODE_REFERER,
   LeetCodeGraphQLClient,
@@ -517,6 +518,7 @@ describe('LeetCodeSubmissionStatusClient', () => {
   });
 
   it('accepts responses just below MAX_SUBMISSION_STATUS_RESPONSE_BYTES and cancels/rejects oversized responses with RemoteSchemaError', async () => {
+    expect(MAX_SUBMISSION_STATUS_RESPONSE_BYTES).toBe(DEFAULT_LEETCODE_MAX_RESPONSE_BYTES);
     // 1. Just below the 1 MiB byte limit -> accepted
     const prefix = '{"data":{"submissionDetails":{"statusCode":10,"pad":"';
     const suffix = '"}}}';
